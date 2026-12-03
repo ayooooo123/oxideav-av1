@@ -144,6 +144,7 @@ pub const EIGHTTAP: u8 = 0;
 pub const EIGHTTAP_SMOOTH: u8 = 1;
 /// `EIGHTTAP_SHARP = 2`.
 pub const EIGHTTAP_SHARP: u8 = 2;
+#[cfg(feature = "decoder")]
 /// `BILINEAR = 3`.
 pub const BILINEAR: u8 = 3;
 /// Sentinel `4` — the 4-tap small-block version of `EIGHTTAP` /
@@ -651,11 +652,11 @@ fn clip3_i32(low: i32, high: i32, v: i32) -> i32 {
 /// `step_x <= 0`, `step_y <= 0`, `interp_filter_x >= 6`,
 /// `interp_filter_y >= 6`, `pred.len() < h * w`.
 #[allow(clippy::too_many_arguments)]
-pub fn block_inter_prediction(
+pub fn block_inter_prediction<R: RefSample>(
     plane: u8,
     subsampling_x: u8,
     subsampling_y: u8,
-    ref_plane: &[u16],
+    ref_plane: &[R],
     ref_stride: usize,
     ref_width: u32,
     ref_height: u32,
@@ -828,12 +829,7 @@ thread_local! {
 /// every partial sum fits `i32` (samples of at most 15 bits in
 /// magnitude against kernels of absolute sum at most 240).
 #[inline]
-fn convolve_row_fixed_phase<T: Copy + Into<i32>>(
-    k: &[i32; 8],
-    src: &[T],
-    out: &mut [i32],
-    shift: u32,
-) {
+fn convolve_row_fixed_phase<T: RefSample>(k: &[i32; 8], src: &[T], out: &mut [i32], shift: u32) {
     let w = out.len();
     out.fill(1 << (shift - 1));
     for (t, &kt) in k.iter().enumerate() {
@@ -841,7 +837,7 @@ fn convolve_row_fixed_phase<T: Copy + Into<i32>>(
             continue;
         }
         for (o, &s) in out.iter_mut().zip(&src[t..t + w]) {
-            *o += kt * s.into();
+            *o += kt * i32::from(s.wide());
         }
     }
     for o in out.iter_mut() {
@@ -857,8 +853,8 @@ fn convolve_row_fixed_phase<T: Copy + Into<i32>>(
 /// the `w + 7` source columns when the block's taps leave the plane.
 /// Identical to the general process term by term.
 #[allow(clippy::too_many_arguments)]
-fn convolve_unscaled(
-    ref_plane: &[u16],
+fn convolve_unscaled<R: RefSample>(
+    ref_plane: &[R],
     ref_stride: usize,
     last_x: i32,
     last_y: i32,
@@ -898,37 +894,15 @@ fn convolve_unscaled(
         for r in rows {
             let ry = clip3_i32(0, last_y, y0 + r as i32) as usize;
             let row = &ref_plane[ry * ref_stride..];
-            let src: &[u16] = if interior_x {
-                &row[x0 as usize..x0 as usize + span]
+            let out = &mut intermediate[r * w..(r + 1) * w];
+            if interior_x {
+                let src = &row[x0 as usize..x0 as usize + span];
+                convolve_row(phase_x, kx, src, out, inter_round0);
             } else {
                 for (k, e) in edge_row[..span].iter_mut().enumerate() {
-                    *e = row[clip3_i32(0, last_x, x0 + k as i32) as usize];
+                    *e = row[clip3_i32(0, last_x, x0 + k as i32) as usize].wide();
                 }
-                &edge_row[..span]
-            };
-            let out = &mut intermediate[r * w..(r + 1) * w];
-            if phase_x == 0 {
-                // Phase 0 is { 0, 0, 0, 128, 0, 0, 0, 0 }: the centre
-                // tap alone, `Round2( 128 * sample, InterRound0 )`.
-                let bias = 1i32 << (inter_round0 - 1);
-                for (o, &v) in out.iter_mut().zip(&src[3..3 + w]) {
-                    *o = (128 * i32::from(v) + bias) >> inter_round0;
-                }
-                continue;
-            }
-            #[cfg(target_arch = "aarch64")]
-            if simd::convolve_row(kx, src, out, inter_round0) {
-                continue;
-            }
-            match w {
-                2 => convolve_row_w::<2>(kx, src, out, inter_round0),
-                4 => convolve_row_w::<4>(kx, src, out, inter_round0),
-                8 => convolve_row_w::<8>(kx, src, out, inter_round0),
-                16 => convolve_row_w::<16>(kx, src, out, inter_round0),
-                32 => convolve_row_w::<32>(kx, src, out, inter_round0),
-                64 => convolve_row_w::<64>(kx, src, out, inter_round0),
-                128 => convolve_row_w::<128>(kx, src, out, inter_round0),
-                _ => convolve_row_fixed_phase(kx, src, out, inter_round0),
+                convolve_row(phase_x, kx, &edge_row[..span], out, inter_round0);
             }
         }
         for r in 0..h {
@@ -948,12 +922,67 @@ fn convolve_unscaled(
     });
 }
 
+/// One row of the §7.11.3.4 horizontal pass at a fixed phase over the
+/// `out.len() + 7` source samples `src`.
+#[inline(always)]
+fn convolve_row<T: RefSample>(
+    phase_x: usize,
+    kx: &[i32; 8],
+    src: &[T],
+    out: &mut [i32],
+    inter_round0: u32,
+) {
+    let w = out.len();
+    if phase_x == 0 {
+        // Phase 0 is { 0, 0, 0, 128, 0, 0, 0, 0 }: the centre tap
+        // alone, `Round2( 128 * sample, InterRound0 )`.
+        let bias = 1i32 << (inter_round0 - 1);
+        for (o, &v) in out.iter_mut().zip(&src[3..3 + w]) {
+            *o = (128 * i32::from(v.wide()) + bias) >> inter_round0;
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if core::mem::size_of::<T>() == 1 {
+            // SAFETY: `RefSample` is implemented only for `u8` and `u16`.
+            let src_u8 =
+                unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len()) };
+            if simd::convolve_row_u8(kx, src_u8, out, inter_round0) {
+                return;
+            }
+        } else if core::mem::size_of::<T>() == 2 {
+            // SAFETY: `RefSample` is implemented only for `u8` and `u16`.
+            let src_u16 =
+                unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u16>(), src.len()) };
+            if simd::convolve_row(kx, src_u16, out, inter_round0) {
+                return;
+            }
+        }
+    }
+    match w {
+        2 => convolve_row_w::<2, T>(kx, src, out, inter_round0),
+        4 => convolve_row_w::<4, T>(kx, src, out, inter_round0),
+        8 => convolve_row_w::<8, T>(kx, src, out, inter_round0),
+        16 => convolve_row_w::<16, T>(kx, src, out, inter_round0),
+        32 => convolve_row_w::<32, T>(kx, src, out, inter_round0),
+        64 => convolve_row_w::<64, T>(kx, src, out, inter_round0),
+        128 => convolve_row_w::<128, T>(kx, src, out, inter_round0),
+        _ => convolve_row_fixed_phase(kx, src, out, inter_round0),
+    }
+}
+
 /// [`convolve_row_fixed_phase`] for a row of exactly `W` outputs: the
 /// sizes are compile-time constants, so every tap's multiply-add runs
 /// across the row in vector lanes (zero taps included — cheaper than a
 /// branch at these widths).
 #[inline(always)]
-fn convolve_row_w<const W: usize>(k: &[i32; 8], src: &[u16], out: &mut [i32], shift: u32) {
+fn convolve_row_w<const W: usize, T: RefSample>(
+    k: &[i32; 8],
+    src: &[T],
+    out: &mut [i32],
+    shift: u32,
+) {
     let src = &src[..W + 7];
     let mut acc = [1i32 << (shift - 1); W];
     for (t, &kt) in k.iter().enumerate() {
@@ -962,7 +991,7 @@ fn convolve_row_w<const W: usize>(k: &[i32; 8], src: &[u16], out: &mut [i32], sh
             continue;
         }
         for (a, &s) in acc.iter_mut().zip(&src[t..t + W]) {
-            *a += kt * i32::from(s);
+            *a += kt * i32::from(s.wide());
         }
     }
     for (o, a) in out[..W].iter_mut().zip(acc) {
@@ -1008,8 +1037,8 @@ fn convolve_column_fixed_phase(k: &[i32; 8], rows: &[i32], w: usize, out: &mut [
 
 /// The general (scaled-reference) §7.11.3.4 process.
 #[allow(clippy::too_many_arguments)]
-fn convolve_scaled(
-    ref_plane: &[u16],
+fn convolve_scaled<R: RefSample>(
+    ref_plane: &[R],
     ref_stride: usize,
     last_x: i32,
     last_y: i32,
@@ -1062,7 +1091,10 @@ fn convolve_scaled(
             let x0 = start_x >> SCALE_SUBPEL_BITS;
             for (c, out) in intermediate[r * w..(r + 1) * w].iter_mut().enumerate() {
                 let rx = clip3_i32(0, last_x, x0 + c as i32) as usize;
-                *out = round2(128 * ref_plane[row_base + rx] as i64, inter_round0) as i32;
+                *out = round2(
+                    128 * i64::from(ref_plane[row_base + rx].wide()),
+                    inter_round0,
+                ) as i32;
             }
             continue;
         }
@@ -1083,13 +1115,13 @@ fn convolve_scaled(
                 let start = row_base + (p_int - 3) as usize;
                 let mut t32: i32 = 0;
                 for (coef, &sample) in coeffs.iter().zip(&ref_plane[start..start + 8]) {
-                    t32 += *coef * i32::from(sample);
+                    t32 += *coef * i32::from(sample.wide());
                 }
                 s = t32 as i64;
             } else {
                 for (t, coef) in coeffs.iter().enumerate() {
                     let rx = clip3_i32(0, last_x, p_int + (t as i32) - 3) as usize;
-                    let sample = ref_plane[row_base + rx] as i64;
+                    let sample = i64::from(ref_plane[row_base + rx].wide());
                     s += (*coef as i64) * sample;
                 }
             }
@@ -1261,7 +1293,7 @@ pub struct PredictInterRef<'a> {
     /// with `ref_stride` column stride. Per-plane sample values are
     /// the spec's `RefFrames[][][..]` values clipped to `BitDepth`
     /// (i.e. `0..=(1 << bit_depth) - 1`).
-    pub ref_plane: &'a [u16],
+    pub ref_plane: RefSamples<'a>,
     /// Column stride of `ref_plane` (`>= ref_width`).
     pub ref_stride: usize,
     /// §7.11.3.3 `RefUpscaledWidth[refIdx]` — pre-superres ref
@@ -1576,26 +1608,52 @@ fn predict_inter_per_ref(
     }
     pred.resize(w * h, 0);
 
-    block_inter_prediction(
-        plane,
-        subsampling_x,
-        subsampling_y,
-        r.ref_plane,
-        r.ref_stride,
-        r.ref_width,
-        r.ref_height,
-        mvs.start_x,
-        mvs.start_y,
-        mvs.step_x,
-        mvs.step_y,
-        w,
-        h,
-        interp_filter_x,
-        interp_filter_y,
-        inter_round0,
-        inter_round1,
-        &mut pred,
-    )?;
+    match r.ref_plane {
+        RefSamples::U8(ref_plane) => {
+            block_inter_prediction(
+                plane,
+                subsampling_x,
+                subsampling_y,
+                ref_plane,
+                r.ref_stride,
+                r.ref_width,
+                r.ref_height,
+                mvs.start_x,
+                mvs.start_y,
+                mvs.step_x,
+                mvs.step_y,
+                w,
+                h,
+                interp_filter_x,
+                interp_filter_y,
+                inter_round0,
+                inter_round1,
+                &mut pred,
+            )?;
+        }
+        RefSamples::U16(ref_plane) => {
+            block_inter_prediction(
+                plane,
+                subsampling_x,
+                subsampling_y,
+                ref_plane,
+                r.ref_stride,
+                r.ref_width,
+                r.ref_height,
+                mvs.start_x,
+                mvs.start_y,
+                mvs.step_x,
+                mvs.step_y,
+                w,
+                h,
+                interp_filter_x,
+                interp_filter_y,
+                inter_round0,
+                inter_round1,
+                &mut pred,
+            )?;
+        }
+    }
     Ok(pred)
 }
 
@@ -2037,29 +2095,60 @@ fn predict_inter_per_ref_warp(
     // it re-derives the per-plane `lastX` / `lastY` internally. (The
     // r390 chroma-warp fix lifted the then-per-plane fields back to
     // luma here; the lift is gone now that the fields ARE luma.)
-    for i8b in 0..i_blocks {
-        for j8b in 0..j_blocks {
-            block_warp(
-                use_warp,
-                plane,
-                subsampling_x,
-                subsampling_y,
-                x,
-                y,
-                i8b as i32,
-                j8b as i32,
-                w,
-                h,
-                r.ref_plane,
-                r.ref_stride,
-                r.ref_upscaled_width,
-                r.ref_height,
-                warp_params,
-                inter_round0,
-                inter_round1,
-                /* pred_stride */ w,
-                &mut pred,
-            )?;
+    match r.ref_plane {
+        RefSamples::U8(ref_plane) => {
+            for i8b in 0..i_blocks {
+                for j8b in 0..j_blocks {
+                    block_warp(
+                        use_warp,
+                        plane,
+                        subsampling_x,
+                        subsampling_y,
+                        x,
+                        y,
+                        i8b as i32,
+                        j8b as i32,
+                        w,
+                        h,
+                        ref_plane,
+                        r.ref_stride,
+                        r.ref_upscaled_width,
+                        r.ref_height,
+                        warp_params,
+                        inter_round0,
+                        inter_round1,
+                        /* pred_stride */ w,
+                        &mut pred,
+                    )?;
+                }
+            }
+        }
+        RefSamples::U16(ref_plane) => {
+            for i8b in 0..i_blocks {
+                for j8b in 0..j_blocks {
+                    block_warp(
+                        use_warp,
+                        plane,
+                        subsampling_x,
+                        subsampling_y,
+                        x,
+                        y,
+                        i8b as i32,
+                        j8b as i32,
+                        w,
+                        h,
+                        ref_plane,
+                        r.ref_stride,
+                        r.ref_upscaled_width,
+                        r.ref_height,
+                        warp_params,
+                        inter_round0,
+                        inter_round1,
+                        /* pred_stride */ w,
+                        &mut pred,
+                    )?;
+                }
+            }
         }
     }
     Ok(pred)
@@ -2866,6 +2955,7 @@ pub const COMPOUND_DIFFWTD: u8 = 1;
 /// `COMPOUND_AVERAGE = 2` (av1-spec p.185 table) — the plain mean
 /// compound mode (no mask; folded into §7.11.3.1).
 pub const COMPOUND_AVERAGE: u8 = 2;
+#[cfg(feature = "encoder")]
 /// `COMPOUND_INTRA = 3` (av1-spec p.185 table) — the inter-intra
 /// blended compound mode driven by §7.11.3.13.
 pub const COMPOUND_INTRA: u8 = 3;
@@ -4601,7 +4691,7 @@ pub const USE_WARP_GLOBAL: u8 = 2;
 /// i8b*8 >= h, j8b*8 >= w, ref_stride < per-plane ref_upscaled_width,
 /// pred_stride < w, pred too short, use_warp not in {1, 2}).
 #[allow(clippy::too_many_arguments)]
-pub fn block_warp(
+pub fn block_warp<R: RefSample>(
     use_warp: u8,
     plane: u8,
     subsampling_x: u8,
@@ -4612,7 +4702,7 @@ pub fn block_warp(
     j8b: i32,
     w: usize,
     h: usize,
-    ref_plane: &[u16],
+    ref_plane: &[R],
     ref_stride: usize,
     ref_upscaled_width: u32,
     ref_frame_height: u32,
@@ -4720,7 +4810,7 @@ pub fn block_warp(
             let mut s: i64 = 0;
             for (i3, coef) in WARPED_FILTERS[offs].iter().enumerate() {
                 let rx = warp_clip3_i32(0, last_x, ix4 + i2 - 3 + (i3 as i32)) as usize;
-                s += (*coef as i64) * (ref_plane[base + rx] as i64);
+                s += (*coef as i64) * i64::from(ref_plane[base + rx].wide());
             }
             // §7.11.3.5 `intermediate[..] = Round2(s, InterRound0)` —
             // plain Round2 (negative sums round toward -∞ + carry).
@@ -5149,6 +5239,76 @@ pub struct InterModeInfo {
     pub mv: [i16; 2],
 }
 
+/// One sample of a stored reference plane: 8-bit pictures are stored
+/// one byte per sample, deeper ones in 16 bits. The §7.11.3 kernels
+/// are generic over it (they widen every sample they read).
+pub trait RefSample: Copy + Default + Send + Sync + 'static {
+    /// The sample value.
+    fn wide(self) -> u16;
+}
+
+impl RefSample for u8 {
+    #[inline(always)]
+    fn wide(self) -> u16 {
+        u16::from(self)
+    }
+}
+
+impl RefSample for u16 {
+    #[inline(always)]
+    fn wide(self) -> u16 {
+        self
+    }
+}
+
+/// The samples of one stored reference plane, row-major.
+#[derive(Debug, Clone, Copy)]
+pub enum RefSamples<'a> {
+    /// One byte per sample (an 8-bit picture in the decoder's §7.20
+    /// store).
+    U8(&'a [u8]),
+    /// 16 bits per sample.
+    U16(&'a [u16]),
+}
+
+impl RefSamples<'_> {
+    /// Sample count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U8(s) => s.len(),
+            Self::U16(s) => s.len(),
+        }
+    }
+
+    /// No sample at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sample at `index`.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<u16> {
+        match self {
+            Self::U8(s) => s.get(index).map(|&v| u16::from(v)),
+            Self::U16(s) => s.get(index).copied(),
+        }
+    }
+}
+
+impl<'a> From<&'a [u16]> for RefSamples<'a> {
+    fn from(samples: &'a [u16]) -> Self {
+        Self::U16(samples)
+    }
+}
+
+impl<'a> From<&'a [u8]> for RefSamples<'a> {
+    fn from(samples: &'a [u8]) -> Self {
+        Self::U8(samples)
+    }
+}
+
 /// §7.11.3.3 per-`refIdx` reference-frame entry — one slot of the
 /// decoder's `FrameStore`, with its dimensions already resolved to the
 /// `(plane, subsampling_*)` the [`reconstruct_inter_block`] call is
@@ -5158,7 +5318,7 @@ pub struct InterModeInfo {
 pub struct RefFrameStoreEntry<'a> {
     /// `FrameStore[ refIdx ]` plane samples (row-major, `stride`
     /// columns).
-    pub plane: &'a [u16],
+    pub plane: RefSamples<'a>,
     /// Column stride of `plane` (`>=` the PER-PLANE width — the
     /// stride stays in this plane's own sample units).
     pub stride: usize,
@@ -6566,6 +6726,7 @@ pub fn reconstruct_inter_intra_block(
     reconstruct_inter_intra_block_at(leaf, ref_frame_idx, bit_depth, warp, planes, 0, 0)
 }
 
+#[cfg(feature = "decoder")]
 /// §5.11.33 task-dispatcher → inter-intra reconstruction bridge — threads
 /// the [`crate::cdf::PartitionWalker::compute_prediction`] dispatcher's
 /// emitted inter-intra task list into the shared
@@ -6689,6 +6850,7 @@ pub fn reconstruct_inter_intra_from_dispatch(
 // >> subY` and the block origin `(baseX, baseY)` — exactly the
 // `reconstruct_inter_block` write region.
 
+#[cfg(feature = "decoder")]
 /// Per-plane §7.11.3.3 reference state a [`crate::PartitionWalker`]
 /// bridge needs to drive one inter-intra block's pixel reconstruction
 /// against its own tracked `CurrFrame[plane]` buffers.
@@ -8743,6 +8905,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// §7.11.3.4 small-block remap per av1-spec p.262.
     #[test]
     fn select_interp_filter_small_block_remap() {
@@ -9509,7 +9672,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -9612,7 +9775,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![7u16; ref_h * ref_w];
         let one = PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -9622,7 +9785,7 @@ mod tests {
         let refs1 = [one];
         let refs2 = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: ref_w,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -9630,7 +9793,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: ref_w,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -9755,7 +9918,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -9906,7 +10069,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -11011,7 +11174,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -11157,7 +11320,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -11272,28 +11435,28 @@ mod tests {
         let decoy = vec![0u16; ref_h * stride];
         let frame_store = [
             RefFrameStoreEntry {
-                plane: &decoy,
+                plane: RefSamples::U16(&decoy),
                 stride,
                 upscaled_width: ref_w as u32,
                 width: ref_w as u32,
                 height: ref_h as u32,
             },
             RefFrameStoreEntry {
-                plane: &decoy,
+                plane: RefSamples::U16(&decoy),
                 stride,
                 upscaled_width: ref_w as u32,
                 width: ref_w as u32,
                 height: ref_h as u32,
             },
             RefFrameStoreEntry {
-                plane: &decoy,
+                plane: RefSamples::U16(&decoy),
                 stride,
                 upscaled_width: ref_w as u32,
                 width: ref_w as u32,
                 height: ref_h as u32,
             },
             RefFrameStoreEntry {
-                plane: &refp,
+                plane: RefSamples::U16(&refp),
                 stride,
                 upscaled_width: ref_w as u32,
                 width: ref_w as u32,
@@ -11386,7 +11549,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![0u16; ref_w * ref_h];
         let store = [RefFrameStoreEntry {
-            plane: &refp,
+            plane: RefSamples::U16(&refp),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -11494,6 +11657,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "encoder")]
     /// §5.11.33 `predict()` frame-level walk — drives a small decoded
     /// mode-info grid of mixed leaves through
     /// [`reconstruct_inter_frame`] and proves the §7.11.3 per-plane
@@ -11533,14 +11697,14 @@ mod tests {
         }
         let decoy = vec![0u16; ref_h * stride];
         let decoy_entry = || RefFrameStoreEntry {
-            plane: &decoy[..],
+            plane: RefSamples::U16(&decoy[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
             height: ref_h as u32,
         };
         let real_entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -11813,7 +11977,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -12018,7 +12182,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![0u16; ref_w * ref_h];
         let store = [RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -12186,7 +12350,7 @@ mod tests {
             }
         }
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -12424,7 +12588,7 @@ mod tests {
     fn r338_reconstruct_inter_frame_warp_ctx_slice_guards() {
         let refp = vec![5u16; 32 * 32];
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: 32,
             upscaled_width: 32,
             width: 32,
@@ -12528,7 +12692,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -12717,7 +12881,7 @@ mod tests {
             mvs[(3 * mi_cols as usize + 1) * 4 + 1],
         ];
         let nb_bundle = |_rf: i8, mv: [i16; 2]| PredictInterRef {
-            ref_plane: &refp[..],
+            ref_plane: RefSamples::U16(&refp[..]),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -12819,7 +12983,7 @@ mod tests {
     fn r378_reconstruct_inter_frame_obmc_ctx_slice_guards() {
         let refp = vec![5u16; 32 * 32];
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: 32,
             upscaled_width: 32,
             width: 32,
@@ -12905,7 +13069,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13032,7 +13196,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13266,7 +13430,7 @@ mod tests {
             mvs[(3 * mi_cols as usize + 1) * 4 + 1],
         ];
         let nb = |mv: [i16; 2]| PredictInterRef {
-            ref_plane: &refp[..],
+            ref_plane: RefSamples::U16(&refp[..]),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -13375,14 +13539,14 @@ mod tests {
         let refp = r294_ref_plane(ref_w, ref_h);
         let decoy = vec![0u16; ref_w * ref_h];
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
             height: ref_h as u32,
         };
         let dec = RefFrameStoreEntry {
-            plane: &decoy[..],
+            plane: RefSamples::U16(&decoy[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13444,7 +13608,7 @@ mod tests {
         // direct predict_inter compound AVERAGE call.
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -13452,7 +13616,7 @@ mod tests {
                 mv: [0, 4],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -13512,7 +13676,7 @@ mod tests {
         let stride = ref_w;
         let refp = r294_ref_plane(ref_w, ref_h);
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13581,7 +13745,7 @@ mod tests {
 
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -13589,7 +13753,7 @@ mod tests {
                 mv: [0, 4],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -13638,7 +13802,7 @@ mod tests {
         let ref_h = 16usize;
         let refp = r294_ref_plane(ref_w, ref_h);
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13725,6 +13889,7 @@ mod tests {
             .expect("overhanging compound write clips instead of erroring");
     }
 
+    #[cfg(feature = "encoder")]
     /// §5.11.33 frame walk — a grid carrying one `COMPOUND_AVERAGE` and
     /// one `COMPOUND_DISTANCE` compound leaf must dispatch each through
     /// [`reconstruct_inter_block_compound`] identically to a direct
@@ -13738,7 +13903,7 @@ mod tests {
         let stride = ref_w;
         let refp = r294_ref_plane(ref_w, ref_h);
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -13959,7 +14124,7 @@ mod tests {
         let stride = ref_w;
         let refp = r294_ref_plane(ref_w, ref_h);
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -14046,7 +14211,7 @@ mod tests {
             // Oracle: predict_inter into a w×h buffer, then stitch.
             let refs = [
                 PredictInterRef {
-                    ref_plane: &refp,
+                    ref_plane: RefSamples::U16(&refp),
                     ref_stride: stride,
                     ref_upscaled_width: ref_w as u32,
                     ref_width: ref_w as u32,
@@ -14054,7 +14219,7 @@ mod tests {
                     mv: [0, 4],
                 },
                 PredictInterRef {
-                    ref_plane: &refp,
+                    ref_plane: RefSamples::U16(&refp),
                     ref_stride: stride,
                     ref_upscaled_width: ref_w as u32,
                     ref_width: ref_w as u32,
@@ -14123,7 +14288,7 @@ mod tests {
         let stride = ref_w;
         let refp = r294_ref_plane(ref_w, ref_h);
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -14279,7 +14444,7 @@ mod tests {
         let stride = ref_w;
         let refp = r294_ref_plane(ref_w, ref_h);
         let real = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -14481,7 +14646,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![0u16; ref_w * ref_h];
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -14562,7 +14727,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![0u16; ref_w * ref_h];
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -14677,7 +14842,7 @@ mod tests {
         }
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -14685,7 +14850,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -14789,7 +14954,7 @@ mod tests {
         }
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -14797,7 +14962,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -14904,7 +15069,7 @@ mod tests {
         }
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -14912,7 +15077,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -15039,7 +15204,7 @@ mod tests {
         }
         let refs = [
             PredictInterRef {
-                ref_plane: &refp0,
+                ref_plane: RefSamples::U16(&refp0),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -15047,7 +15212,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp1,
+                ref_plane: RefSamples::U16(&refp1),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -15190,7 +15355,7 @@ mod tests {
         }
         let refs = [
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -15198,7 +15363,7 @@ mod tests {
                 mv: [0, 0],
             },
             PredictInterRef {
-                ref_plane: &refp,
+                ref_plane: RefSamples::U16(&refp),
                 ref_stride: stride,
                 ref_upscaled_width: ref_w as u32,
                 ref_width: ref_w as u32,
@@ -15304,7 +15469,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![0u16; ref_w * ref_h];
         let single = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -15424,7 +15589,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -15522,7 +15687,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -15621,7 +15786,7 @@ mod tests {
             }
         }
         let store = [RefFrameStoreEntry {
-            plane: &refp,
+            plane: RefSamples::U16(&refp),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -15671,7 +15836,7 @@ mod tests {
         // Expected: predict_inter WARP arm into a w×h scratch, then the
         // same (x, y) footprint copy.
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -15722,7 +15887,7 @@ mod tests {
     fn r338_reconstruct_inter_block_warp_arg_guards() {
         let refp = vec![7u16; 32 * 32];
         let store = [RefFrameStoreEntry {
-            plane: &refp,
+            plane: RefSamples::U16(&refp),
             stride: 32,
             upscaled_width: 32,
             width: 32,
@@ -15851,7 +16016,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -15945,7 +16110,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16039,7 +16204,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16131,7 +16296,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16218,7 +16383,7 @@ mod tests {
         let stride = ref_w;
         let refp = vec![0u16; ref_h * stride];
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16407,7 +16572,7 @@ mod tests {
             }
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16503,7 +16668,7 @@ mod tests {
             *v.1 = (v.0 & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16606,7 +16771,7 @@ mod tests {
             *v = ((i * 7) & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16711,7 +16876,7 @@ mod tests {
             *v = ((i * 11) & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16812,7 +16977,7 @@ mod tests {
         }
 
         let curr_ref = PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16857,7 +17022,7 @@ mod tests {
         // changes the neighbour's translational MC vs. the current
         // block's prediction so the blend has a real effect.
         let nb_ref = PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16948,7 +17113,7 @@ mod tests {
             *v = ((i * 5) & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -16988,7 +17153,7 @@ mod tests {
         // above-pass were to fire. With
         // `plane_residual_size_ge_block_8x8 == false` it doesn't.
         let nb_ref = PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17061,7 +17226,7 @@ mod tests {
             *v = ((i * 13) & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17106,7 +17271,7 @@ mod tests {
         // Would-be-effective neighbour — but the nLimit = 0 cap
         // means the driver doesn't visit it.
         let nb_ref = PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17181,7 +17346,7 @@ mod tests {
             *v = ((i * 17) & 0xff) as u16;
         }
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: ref_w,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17296,7 +17461,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -17319,7 +17484,7 @@ mod tests {
         // Build the same ObmcParams the driver consumes: one distinct-MV
         // above neighbour resolved against the same FrameStore entry.
         let nb_bundle = PredictInterRef {
-            ref_plane: &refp[..],
+            ref_plane: RefSamples::U16(&refp[..]),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17350,7 +17515,7 @@ mod tests {
         // Direct predict_inter OBMC oracle into a w×h scratch (the block's
         // own ref is FrameStore[2] = same buffer, mv [0,0]).
         let own = [PredictInterRef {
-            ref_plane: &refp[..],
+            ref_plane: RefSamples::U16(&refp[..]),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17425,7 +17590,7 @@ mod tests {
     fn r355_reconstruct_inter_block_obmc_rejects_intra_ref() {
         let refp = vec![5u16; 16 * 16];
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: 16,
             upscaled_width: 16,
             width: 16,
@@ -17497,7 +17662,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -17558,7 +17723,7 @@ mod tests {
 
         // Oracle: `predict_inter` over a copy of the intra window.
         let refs = [PredictInterRef {
-            ref_plane: &refp,
+            ref_plane: RefSamples::U16(&refp),
             ref_stride: stride,
             ref_upscaled_width: ref_w as u32,
             ref_width: ref_w as u32,
@@ -17631,7 +17796,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -17771,7 +17936,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -17913,6 +18078,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "decoder")]
     /// r301 §5.11.33 task-dispatcher → reconstruction bridge: a dispatcher
     /// readout (`is_inter_intra == true`, one intra-half task per plane)
     /// threaded through [`reconstruct_inter_intra_from_dispatch`] must drive
@@ -17931,7 +18097,7 @@ mod tests {
             }
         }
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,
@@ -18043,6 +18209,7 @@ mod tests {
         assert_ne!(bridged, seed, "the inter-intra blend must modify the plane");
     }
 
+    #[cfg(feature = "decoder")]
     /// r301 dispatch-bridge guards: a non-inter-intra readout, a plane
     /// coverage shorter than the supplied planes, and a readout whose
     /// intra-half mode disagrees with the leaf's `interintra_mode` are all
@@ -18053,7 +18220,7 @@ mod tests {
         let ref_h: usize = 16;
         let refp = vec![7u16; ref_h * ref_w];
         let entry = RefFrameStoreEntry {
-            plane: &refp[..],
+            plane: RefSamples::U16(&refp[..]),
             stride: ref_w,
             upscaled_width: ref_w as u32,
             width: ref_w as u32,

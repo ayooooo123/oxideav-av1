@@ -142,6 +142,7 @@ impl<'a> BitReader<'a> {
         Ok((v << 1) - m + extra_bit)
     }
 
+    #[cfg(feature = "decoder")]
     /// `uvlc()` per §4.10.3.
     ///
     /// The spec caps the returned value at `(1 << 32) - 1` (the loop
@@ -242,6 +243,7 @@ mod tests {
         assert_eq!(err, Error::UnexpectedEnd);
     }
 
+    #[cfg(feature = "decoder")]
     #[test]
     fn uvlc_decodes_zero() {
         // leadingZeros=0, done=1 — single bit "1" encodes 0.
@@ -250,6 +252,7 @@ mod tests {
         assert_eq!(br.position(), 1);
     }
 
+    #[cfg(feature = "decoder")]
     #[test]
     fn uvlc_decodes_one_two_three() {
         // value=1: bits "0 1 0" = 0b010_..., 3 bits. (lz=1, value=0,
@@ -333,6 +336,7 @@ mod tests {
         assert_eq!(br.position(), 8);
     }
 
+    #[cfg(feature = "decoder")]
     #[test]
     fn uvlc_returns_sentinel_on_32_leading_zeros() {
         // 32 zero bits followed by anything must yield u32::MAX per

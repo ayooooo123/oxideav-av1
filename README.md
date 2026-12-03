@@ -7,6 +7,61 @@ built from the public AV1 Bitstream & Decoding Process Specification.
 Part of the [oxideav](https://github.com/OxideAV/oxideav-workspace)
 framework.
 
+## Cargo features
+
+| Feature | In `default` | What it compiles |
+|---|---|---|
+| `decoder` | yes | The decode half: OBU / header parsing, the symbol decoder and the §5.11 syntax walk, reconstruction, the in-loop filter drivers; `decode_av1*`, `decoder::*`, `tile_list`. |
+| `encoder` | yes | The encode half: the still / key-frame / GOP encoders, their searches and elections, the bitstream writers; `encode_av1`, `encoder::*`. |
+| `registry` | yes | The `oxideav-core` integration (`registry` module, `register`, the `register!` entry). Registers whichever halves are compiled, with matching capability flags. Without it the crate has **no dependency**. |
+
+```toml
+# everything (what you get today)
+oxideav-av1 = "0.1"
+
+# decode only, through the oxideav-core registry
+oxideav-av1 = { version = "0.1", default-features = false, features = ["decoder", "registry"] }
+
+# decode only, direct API (`decode_av1`, `decoder::SpecDecodeSession`), zero dependencies
+oxideav-av1 = { version = "0.1", default-features = false, features = ["decoder"] }
+
+# encode only (add "registry" for the framework encoder)
+oxideav-av1 = { version = "0.1", default-features = false, features = ["encoder"] }
+```
+
+The two halves share the code both need — CDF tables, intra / inter
+prediction, the inverse transforms, the filter kernels, the header
+records — and nothing else: the shared modules are gated item by item
+from a reachability analysis of each half, so a decoder-only build
+compiles no writer, search or forward-transform code and an
+encoder-only build compiles no symbol decoder, syntax walk or bitstream
+parser (the encoder reconstructs through the shared prediction /
+transform / filter kernels, not through the decoder). Every selection
+builds, passes `cargo clippy --all-targets -- -D warnings` (no dead
+code in a single-half build) and passes `cargo test` with the tests it
+keeps; a build with neither half stops at one `compile_error!` naming
+the two features. The IVF reader (`oxideav_av1::ivf`) is available to
+either half.
+
+Measured on this crate at the commit that introduced the features
+(Apple M5 Max, `cargo build --release -j 4` of a minimal consumer
+binary from a clean target, best wall of three / rustc CPU seconds;
+sizes from the same builds):
+
+| Selection | Clean release build (wall / CPU) | `.rlib` | Linked binary (stripped) |
+|---|---|---|---|
+| default (`decoder` + `encoder` + `registry`, builds `oxideav-core` too), decode + encode | 20.2 s / 51.4 s | 12.6 MiB | 2.56 MiB (2.20 MiB) |
+| `decoder` + `encoder`, decode + encode | 16.6 s / 40.7 s | 12.4 MiB | 2.56 MiB (2.20 MiB) |
+| `decoder`, decodes an IVF file | **6.7 s / 18.0 s** | **7.1 MiB** | 1.59 MiB (1.36 MiB) |
+| `encoder`, encodes a key frame | 10.9 s / 30.6 s | 10.1 MiB | 1.77 MiB (1.51 MiB) |
+
+The linker already dropped the unused half from a binary — the same
+decode-only program against the default features links to 1.59 MiB as
+well (encode-only: 1.81 MiB) — so the saving is in what is compiled:
+a decoder-only build takes 60 % less wall time and 56 % less compiler
+CPU than both halves and its `.rlib` is 43 % smaller; an encoder-only
+build saves 34 % wall / 25 % CPU and 19 % of the `.rlib`.
+
 ## Explicit SIMD kernels
 
 Four stages run in explicit 128-bit lanes on top of the portable kernels,
@@ -2594,12 +2649,188 @@ symbols 14 %, CDEF 5 %; 12 MP lossy encode — symbol pricing 22 %
 (counting writer + CDF adaptation), palette colour-map pricing 11 %,
 forward DCT 11 %, price-scope snapshot / restore 8 %.
 
-Still open: 8-bit storage for 8-bit streams (the kernels already
-accept `u8`; the walker and the reference store are fixed at 16
-bits), a deblocking pass that decides filter lengths per edge run
+Still open: 8-bit storage of the picture being reconstructed (the
+reference store keeps 8-bit pictures a byte per sample since r497 —
+see below; the walker's `CurrFrame` is 16-bit), a deblocking pass that decides filter lengths per edge run
 before filtering, the encoder's per-candidate CDF-context copy and
 per-mode prediction buffers, and the frame-parallel residue of the
 2×2-tile clip (8 → 16 workers gains 8 %).
+
+#### Inter encode effort, single-parse frame-parallel decode, tile-parallel inter decode (r489)
+
+**Encoder — `encode_gop_yuv_with_options` / `GopEffort`.** The KEY + P
+GOP encoder had one speed: exhaustive. A sample of it on 8 frames of
+320×240 (`testsrc2`, `base_q_idx` 120, 92 s on a quiet machine) shows
+where the time went. By structure: every square node from 64×64 down to 4×4 codes an
+inter leaf, an intra leaf, eight rectangular / T / strip shapes and
+the recursive split; every inter leaf scans a 9×9 step-4 grid over ±16
+plus a 7×7 refinement per reference (about 130 block SSDs, each sample
+edge-clamped), refines 16–24 sub-pel positions and scores some 18 mode candidates, 34
+masked-compound, 20 inter-intra, three filter and the OBMC / warp arms
+— each a full three-plane prediction through the decoder's leaf driver
+— then runs a transform-depth ladder with up to 16 transform types per
+unit under exact bit pricing; and the frame is searched two to four
+times over (quantiser-matrix ladder, delta-q arm), the GOP again for
+each film-grain candidate. By self time: 16 % copying (rate-twin
+writer-state clones and per-unit price forks), 14 % the sub-pel
+convolution, 10 % the leaf mode loop, 7 % the allocator, 6 % mask
+blends, 5 % transforms.
+
+`GopEffort::Best` keeps that search (byte-identical to
+`encode_gop_yuv_with_q`). The four bounded levels restructure it:
+
+- **Partition walk** top-down to 8×8. Each node is coded as one inter
+  leaf first; a leaf whose residual quantises to nothing, or whose
+  distortion is at the quantiser's noise floor, ends the descent; the
+  intra arm runs only on unsettled nodes; `PARTITION_SPLIT` is
+  abandoned as soon as the children coded so far cost more than the
+  leaf. Node decisions are priced by the real symbol sequence, on one
+  rate twin per tile that moves by block-scope snapshots (the
+  exhaustive walk clones the whole-frame write state per superblock
+  and per candidate).
+- **Motion search.** The §7.10.2 stack predictors are scored first and
+  end the leaf's search when one predicts to within the noise floor.
+  Otherwise one integer search per reference, seeded by the stack and
+  by the vectors already settled for the parent and neighbouring
+  blocks — a shrinking four-point pattern on SAD with a row-wise early
+  exit — then sub-pel refinement around its winner only. The second
+  reference and the compound pair are searched only while the block is
+  still above the floor.
+- **Candidates** are scored on a luma-only prediction (the decoder's
+  own §7.11.3 kernel); chroma is predicted once, for the winner. One
+  residual pass per leaf with dead-zone rounding.
+- **Frames** code a fixed `EIGHTTAP` filter and no motion-mode /
+  skip-mode symbols, and are searched once.
+
+Apple M-series, release build, one thread, medians of five in one
+quiet session (the exhaustive row is one run; on the same machine
+shared with a dozen other builds the default level measured up to
+1.2 s and the exhaustive encoder 99.9 s); `cargo run --release --example gop_bench -- --raw
+<clip>.yuv --size WxH --frames 8 --q Q --effort E`; clips from `ffmpeg
+-f lavfi -i testsrc2=…` / `mandelbrot=…` / `testsrc2,noise=alls=6`.
+Every stream decodes to the encoder's reconstruction in this crate's
+decoder and in a black-box decoder process.
+
+| 8 frames | effort | time | bytes | luma PSNR |
+|---|---|---|---|---|
+| `testsrc2` 320×240, q 120 | all-intra (`StillSpeed::Fast`) | 0.36 s | 16 549 | 45.55 dB |
+| | `Fastest` | 0.14 s | 12 315 | 44.19 dB |
+| | `Fast` | 0.19 s | 11 609 | 45.26 dB |
+| | `Balanced` (default) | 0.56 s | 10 523 | 44.42 dB |
+| | `Thorough` | 1.37 s | 10 372 | 44.63 dB |
+| | `Best` (the pre-r489 encoder) | 91.8 s | 4 972 | 39.55 dB |
+| `mandelbrot` zoom 320×240, q 90 | all-intra | 0.47 s | 93 963 | 41.69 dB |
+| | `Fastest` / `Fast` | 0.15 s / 0.33 s | 33 041 / 31 359 | 41.03 / 41.80 dB |
+| | `Balanced` / `Thorough` | 0.75 s / 1.62 s | 27 415 / 27 475 | 41.52 / 41.61 dB |
+| noisy `testsrc2` 352×288, q 90 | all-intra | 0.59 s | 68 084 | 38.32 dB |
+| | `Fastest` / `Fast` | 0.51 s / 0.76 s | 50 245 / 43 039 | 37.90 / 38.27 dB |
+| | `Balanced` / `Thorough` | 1.59 s / 2.62 s | 33 159 / 32 851 | 38.12 / 38.14 dB |
+
+The exhaustive encoder lands on a different operating point at the
+same `base_q_idx` (its exact-priced skip-mode and residual elections
+trade about 5 dB for half the bytes), so compare by rate at matched
+quality: on the `testsrc2` clip `Balanced` reaches 38.43 dB in 5 455 B
+(q 160) and 51.45 dB in 15 649 B (q 60); all-intra needs 11 339 B for
+40.12 dB and 23 078 B for 51.78 dB; `Best` codes 39.55 dB in 4 972 B
+and 46.20 dB in 12 442 B (q 60, 111 s). Interpolated at 39.55 dB the
+default costs about 6.4 kB — some 40 % under all-intra and some 30 %
+over the exhaustive search, at well under 1 % of its time. Not in the
+bounded search: rectangular and 4×4 partitions, masked / inter-intra
+compounds, OBMC and warped motion, switchable filters, the skip-mode
+leaf (its election at this encoder's λ costs more than it saves once
+it stops the partition descent — measured).
+
+**Encoder threading for inter frames.** Under `GopOptions::threads`
+(serial by default) the bounded efforts search the tiles of a
+multi-tile frame on workers: each worker searches its share of the
+tiles on its own search state — a tile reads nothing another tile of
+its frame writes — and the shares are stitched (reconstruction and
+motion-vector mirror by tile rectangle, trees in tile order, the write
+state rebuilt by the one write pass that produces the bytes). The KEY
+frame's tile search and the CDEF election ride the same budget. The
+stream is identical at every budget (`tests/gop_effort.rs`). 8 frames
+of 1280×720 `testsrc2`, `Balanced`, q 120, 4×2 tiles (`gop_bench …
+--tiles 2x1 --threads N`), medians of five: 2.73 s at 1 thread,
+1.79 s at 2, 1.45 s at 4, 1.03 s at 8 (85 646 B, 43.04 dB at each). What still
+runs serial per frame: the stitch's write pass, the CDEF
+application, and the frame chain itself.
+
+**Through the framework.** The registry encoder used to code every
+frame as a KEY frame. Options `gop = N` (`1..=64`; default `1`, the
+behaviour so far) and `effort` (`fastest` … `best`, default
+`balanced`) switch it to inter coding: it collects `N` frames, codes
+them as one KEY + P group and emits one packet per frame, the first of
+each group flagged as the sync sample (`flush` codes a shorter last
+group). Quality (`q` / `quality` / `lossless`), the colour signalling,
+the tile options and the `ExecutionContext` thread budget apply as on
+the intra modes; every group is an independent coded video sequence.
+
+**Decoder — one parse per frame.** Under a worker budget a referenced
+frame walks its syntax first (so the next frame's walk can start from
+its end CDFs, motion field and segment map) and then walks again to
+reconstruct. The second walk decoded every symbol a second time. The
+syntax walk now records the value of every symbol and bool it reads —
+one byte each — and the reconstruction walk replays that tape: no
+arithmetic decoding and no CDF adaptation the second time round (the
+one-tile row of the table below is this change alone).
+
+**Decoder — tile-parallel inter frames.** Intra tiles already decoded
+on tile-sized walkers in parallel; inter tiles did not, because the
+inter arms read frame-level state at frame positions. Each tile worker
+now owns one frame-scope walker, walks the tiles it draws on it (tiles
+write disjoint rectangles), and the frame walker imports each finished
+rectangle (mode-info grids, samples, restoration units); the in-loop
+filters advance, and the §7.20 rows publish, as each tile row
+completes. The workers come out of the session's budget: a frame
+decoding on a frame worker holds one turn and takes — without waiting
+— only the turns that are free at that moment, so frames and tiles
+together never run more than the granted threads (a frame that finds
+no free turn walks its tiles serially, on no second walker). Output is
+identical at every budget (`tests/decode_inter_tiles.rs`: 2×2 / 4×2
+layouts, 4:2:0 / 4:4:4, with CDEF and loop restoration, 1 / 2 / 3 / 4
+/ 8 workers through the registry decoder and a direct session). The
+same work fixed a latent frame-parallel fault: a leaf whose vector
+reaches above the frame clamps every read to the top rows but waited
+for none of them, so the first such leaf of a frame could read a
+reference before its first rows were published (decode error, never
+wrong pixels).
+
+1080p, 120 frames, a black-box encoder at its preset 8 (`testsrc2`),
+one temporal unit per packet through the registry decoder
+(`examples/decode_bench <clip> threads=N stream=1 mode=registry`),
+frames per second, median of five runs, before and after measured in
+the same quiet session; the digests of all planes agree before / after
+and across budgets.
+
+| Clip | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|
+| random-access GOP, one tile | 109.5 → 108.5 | 199.6 → 206.4 | 316.7 → 320.7 | 471.3 → 492.2 |
+| random-access GOP, 2×2 tiles | 114.9 → 113.4 | 187.1 → 211.0 | 339.8 → 338.4 | 484.3 → 492.5 |
+| low-delay GOP, 4×2 tiles | 97.2 → 96.6 | 170.3 → 184.7 | 237.3 → 258.8 | 237.5 → 262.1 |
+
+One worker takes neither path (no syntax-only walk, no tile threads).
+The gains are modest because the frame level already spends the
+budget: with frames on every turn there are few free ones for tiles,
+and a turn is held by a frame even while it waits for reference rows.
+A first version that gave every frame `threads` tile workers on top of
+the frame workers measured 231 / 448 / 562 fps on the 2×2 clip and
+199 / 308 / 326 fps on the low-delay clip — by running several times
+the granted thread count (and tripling the resident set), which the
+threading policy rules out. The headroom it shows is real, though: a
+turn that is released while its frame waits on a reference would let
+the tile workers of the frame being waited on use it within the
+budget. Peak resident set on the low-delay clip is unchanged (232 →
+217 MiB at 4 workers, 345 → 339 MiB at 8).
+`SpecDecodeSession::set_inter_tile_parallel(false)` (registry decoder
+option `inter_tile_parallel=false`) keeps the serial tile walk of
+inter frames with the same samples.
+
+**Decoder — film-grain opt-out.** `SpecDecodeSession::set_film_grain(
+false)` (registry decoder option `film_grain=false`) outputs frames
+without §7.18.3 synthesis — the pre-grain reconstruction, exactly the
+samples the reference store holds, and what a black-box decoder
+outputs with its own grain switch off (`tests/film_grain_opt_out.rs`).
+The default is the conformant, grained output.
 
 ## WebAssembly
 
@@ -2610,6 +2841,109 @@ build. CI checks the library for that target and runs `wasm-probe/`
 — a resize + superres decode through the registry decoder and a still
 encode, both under a multi-thread budget — under Node, comparing its
 digest with the native one.
+
+#### In-loop filters, film grain and the 8-bit reference store (r497)
+
+Byte-identical work: every stream below decodes to the same digest
+before and after, each equals `dav1d`'s output (MD5 of all planes),
+and the conformance pins are unchanged.
+
+A wider black-box matrix ran on the final code as well: 296 streams
+from `aomenc` and `SvtAv1EncApp` — five extents from 64×64 to 640×360
+including the odd 201×113, 8 and 10 bits, 4:2:0 / 4:4:4 / 4:2:2 /
+monochrome, eight tool settings each (two quantisers with and without
+lagged alt-refs, loop restoration, film grain, 2×2 tiles, superres,
+dynamic resize, screen content) — decoded at 1 and 4 workers and
+compared with `dav1d` plane for plane: 592 of 592 comparisons
+identical (40 combinations an encoder refused to produce are not
+counted).
+
+Method: Apple M5 Max, release build, `examples/decode_bench`; streams
+made with black-box encoders from a synthetic source (`testsrc2` +
+noise blended with `mandelbrot`): `aomenc --cpu-used=8 --cq-level=34
+--tile-columns=1 --tile-rows=1` and `SvtAv1EncApp --preset 9 --crf
+34`, 16 frames at 1080p and 8 at 2160p, 8 and 10 bits; a
+loop-restoration stream (`aomenc --cpu-used=4 --enable-restoration=1`)
+and a film-grain stream (`--film-grain-test=3`), 10 frames at 1080p.
+The host was shared with other builds during the runs, so wall times
+are the best of 7 – 8 and the retired-instruction counts
+(`/usr/bin/time -l`), which do not depend on the load, are given too.
+
+Stage times, one worker, whole clip (`mode=direct`), before → after:
+
+| Clip | Deblocking | CDEF | Film grain | All stages |
+|---|---|---|---|---|
+| 1080p 8-bit, `aomenc` | 119.8 → 65.7 ms | 43.3 → 31.1 ms | | 357 → 317 ms |
+| 1080p 10-bit, `aomenc` | 119.4 → 62.9 ms | 60.9 → 42.5 ms | | 389 → 300 ms |
+| 2160p 8-bit, `aomenc` | 213.6 → 123.7 ms | 126.8 → 73.3 ms | | 785 → 672 ms |
+| 2160p 10-bit, SVT-AV1 | 73.3 → 43.7 ms | 43.2 → 43.9 ms | | 506 → 479 ms |
+| 1080p 8-bit, loop restoration | 58.2 → 32.7 ms | 31.5 → 19.8 ms | | 263 → 218 ms |
+| 1080p 8-bit, film grain | 89.5 → 42.0 ms | 33.1 → 21.6 ms | 141.4 → 45.7 ms | 419 → 243 ms |
+| 1080p 10-bit, film grain | 74.8 → 39.8 ms | 42.6 → 30.0 ms | 148.8 → 68.6 ms | 403 → 274 ms |
+
+Loop restoration itself was 14 ms of the restoration clip before and
+after (5 % of the decode; its row-wise kernels were left as they
+are). What remains is the tile walk (parse + prediction + inverse
+transforms): 55 – 75 % of a one-worker decode.
+
+End to end through the registry decoder, one temporal unit per packet
+(`mode=registry stream=1`), before → after:
+
+| Clip | fps, 1 worker | Instructions (1 worker) | fps, 4 workers | fps, 8 | fps, 16 | Peak RSS, 1 worker |
+|---|---|---|---|---|---|---|
+| 1080p 8-bit, `aomenc` 2×2 tiles | 59.4 → 74.2 | 6.26 → 4.65 G | 64.5 → 89.9 | 66.7 → 104.2 | 65.5 → 97.9 | 110 → 89 MiB |
+| 1080p 8-bit, SVT-AV1 | 87.1 → 95.3 | 3.77 → 3.45 G | 129.4 → 143.2 | 142.4 → 155.0 | 168.9 → 198.0 | 97 → 79 MiB |
+| 1080p 10-bit, `aomenc` | 55.7 → 69.5 | 6.55 → 4.91 G | 63.8 → 78.9 | 66.8 → 84.4 | 62.8 → 82.4 | 112 → 117 MiB |
+| 1080p 10-bit, SVT-AV1 | 85.9 → 90.6 | 3.64 → 3.39 G | 140.5 → 148.1 | 159.5 → 170.1 | 168.4 → 180.1 | 96 → 97 MiB |
+| 2160p 8-bit, `aomenc` | 15.1 → 18.7 | 11.35 → 8.72 G | 18.8 → 23.8 | 18.5 → 27.4 | 19.6 → 26.5 | 319 → 235 MiB |
+| 2160p 8-bit, SVT-AV1 | 20.0 → 21.2 | 7.79 → 6.96 G | 37.1 → 41.3 | 47.3 → 51.4 | 49.3 → 52.9 | 232 → 183 MiB |
+| 2160p 10-bit, `aomenc` | 13.2 → 15.8 | 11.14 → 8.58 G | 17.0 → 19.1 | 16.9 → 22.7 | 20.1 → 24.8 | 332 → 333 MiB |
+| 2160p 10-bit, SVT-AV1 | 17.7 → 18.6 | 7.39 → 6.65 G | 39.9 → 44.9 | 48.7 → 52.7 | 48.4 → 53.2 | 237 → 233 MiB |
+| 1080p 8-bit, film grain | 25.8 → 41.5 | 7.65 → 4.08 G | 56.2 → 75.7 | 60.7 → 74.7 | 59.0 → 72.9 | 168 → 68 MiB |
+| 1080p 10-bit, film grain | 25.3 → 40.9 | 8.24 → 4.85 G | 44.9 → 56.1 | 45.6 → 56.2 | 44.8 → 55.0 | 165 → 105 MiB |
+
+(Worker counts are the opt-in `ExecutionContext` budget; the library
+default is serial. 8-frame / 16-frame clips leave little for frame
+threading to chew on — the 300-frame figures of the r484 table above
+are the ones to read for scaling.)
+
+What changed:
+
+* **Deblocking (§7.14).** The four-line edge kernel is one routine
+  per tap count the edge reads (4, the chroma 6, 8, 14) with
+  constant-length lane loops: a vertical edge gathers one contiguous
+  run per line, a horizontal one one run per tap; the §7.14.6.2 masks
+  are lane-wise; the §7.14.6.4 wide filters are one sliding sum over
+  all four lanes. The frame's edge table takes a block's four levels
+  from a per-frame table of its (segment, reference, `modeType`) class
+  when the block carries no loop-filter delta.
+* **CDEF (§7.15).** A tap of zero strength is not evaluated: a flat
+  block (`var = 0`, primary strength 0) runs the eight secondary taps
+  only, a zero secondary strength the four primary ones. Where only
+  one strength is in play the neighbour min / max is not computed
+  either: the weights of one group total 12 of 16, so `x + delta`
+  already lies between the neighbours the sum read and the final
+  `Clip3` is the identity.
+* **Film grain (§7.18.3).** Noise stripes are built by row (a slice of
+  the 73 × 82 template plus the left-edge blend) into 16-bit storage,
+  and each output row takes its noise straight from the stripes — the
+  full-size noise image, an `i32` per sample per plane, is gone (most
+  of the resident-set drop of the grain rows above). Planes without scaling points build no stripes; the
+  interpolated `scale_lut` of a 10 / 12-bit stream is computed once
+  per frame.
+* **8-bit pictures are stored a byte per sample.** The §7.20 reference
+  store was 16 bits at every depth. The §7.11.3.4 convolutions and the
+  §7.11.3.5 warp filter are now generic over the stored sample type
+  and dispatch once per block; the picture being reconstructed stays
+  16-bit (one per frame in flight), so no reconstruction code is
+  duplicated and the store narrows rows as they become final. Peak
+  live heap of a streamed one-worker decode: 1080p 64 → 43 MiB, 2160p
+  170 → 122 MiB; decode speed is unchanged by it (3.448 → 3.455 G
+  instructions on the 1080p SVT-AV1 clip). Going further — an 8-bit
+  `CurrFrame` — would take one more picture per frame in flight
+  (3 MiB at 1080p, 12 MiB at 2160p per worker) at the price of making
+  the §5.11 walker, intra prediction and reconstruction generic over
+  the sample type; sized against that cost, it was left.
 
 ## Module layout
 

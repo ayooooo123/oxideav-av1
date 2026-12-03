@@ -29,10 +29,12 @@
 use crate::Error;
 use crate::bitreader::BitReader;
 
+#[cfg(feature = "decoder")]
 /// `EC_PROB_SHIFT` — number of bits to reduce CDF precision during
 /// arithmetic coding (§3, symbol-table constant; value 6).
 const EC_PROB_SHIFT: u32 = 6;
 
+#[cfg(feature = "decoder")]
 /// `EC_MIN_PROB` — minimum probability assigned to each symbol during
 /// arithmetic coding (§3, symbol-table constant; value 4).
 const EC_MIN_PROB: u32 = 4;
@@ -47,6 +49,7 @@ fn floor_log2(x: u32) -> u32 {
     if x == 0 { 0 } else { 31 - x.leading_zeros() }
 }
 
+#[cfg(feature = "decoder")]
 /// `inverse_recenter(r, v)` per §5.9.29. Shared by the
 /// `decode_*_subexp_with_ref_bool` helpers (the arithmetic-coded twins
 /// of the §5.9.26/§5.9.27 header-bitstream recentred reads).
@@ -60,6 +63,7 @@ fn inverse_recenter(r: i64, v: i64) -> i64 {
     }
 }
 
+#[cfg(feature = "decoder")]
 /// The AV1 symbol (arithmetic) decoder, §8.2.
 ///
 /// Wraps the crate's MSB-first `BitReader` positioned at the
@@ -106,9 +110,31 @@ pub struct SymbolDecoder<'a> {
     /// frame-header `disable_cdf_update` flag). The §8.2.6 decode step
     /// itself is unaffected.
     disable_cdf_update: bool,
+    /// r489 — symbol tape (see [`Self::record_tape`] /
+    /// [`Self::replay`]): [`TAPE_OFF`], [`TAPE_RECORD`] or
+    /// [`TAPE_REPLAY`].
+    tape_mode: u8,
+    /// The tape being recorded (one byte per decoded symbol / bool).
+    tape_rec: Vec<u8>,
+    /// The tape being replayed and the next entry to hand out.
+    tape_src: &'a [u8],
+    tape_pos: usize,
 }
 
+#[cfg(feature = "decoder")]
+/// No tape: the decoder reads the partition.
+const TAPE_OFF: u8 = 0;
+#[cfg(feature = "decoder")]
+/// Every decoded symbol / bool is appended to the tape.
+const TAPE_RECORD: u8 = 1;
+#[cfg(feature = "decoder")]
+/// Every read returns the next tape entry; the partition is not read
+/// and no CDF is adapted.
+const TAPE_REPLAY: u8 = 2;
+
+#[cfg(feature = "decoder")]
 impl<'a> SymbolDecoder<'a> {
+    #[cfg(feature = "decoder")]
     /// `init_symbol( sz )` — §8.2.2.
     ///
     /// Initialise the arithmetic decoder over the next `sz` bytes,
@@ -154,11 +180,72 @@ impl<'a> SymbolDecoder<'a> {
             range,
             max_bits,
             disable_cdf_update,
+            tape_mode: TAPE_OFF,
+            tape_rec: Vec::new(),
+            tape_src: &[],
+            tape_pos: 0,
         };
         d.refill();
         Ok(d)
     }
 
+    #[cfg(feature = "decoder")]
+    /// r489 — start recording every value this decoder hands out
+    /// (symbols and bools, in read order) onto a tape; one byte each.
+    /// A syntax walk is a deterministic function of those values, so a
+    /// second walk of the same partition can run from the tape
+    /// ([`Self::replay`]) without decoding or adapting anything.
+    pub(crate) fn record_tape(&mut self, capacity: usize) {
+        self.tape_mode = TAPE_RECORD;
+        self.tape_rec = Vec::with_capacity(capacity);
+    }
+
+    #[cfg(feature = "decoder")]
+    /// The tape recorded since [`Self::record_tape`].
+    pub(crate) fn take_tape(&mut self) -> Vec<u8> {
+        self.tape_mode = TAPE_OFF;
+        std::mem::take(&mut self.tape_rec)
+    }
+
+    #[cfg(feature = "decoder")]
+    /// r489 — a decoder that replays `tape` (recorded by
+    /// [`Self::record_tape`] over the same partition and the same
+    /// syntax walk): every read returns the next recorded value. The
+    /// CDF arrays passed to the reads are left untouched, so the
+    /// caller's CDF state is NOT the adapted state after a replay.
+    /// Reading past the tape is [`Error::UnexpectedEnd`].
+    pub(crate) fn replay(tape: &'a [u8]) -> Self {
+        Self {
+            bytes: &[],
+            sz: 0,
+            value_reg: 0,
+            reserve_bits: 0,
+            next_byte: 0,
+            short: false,
+            range: 1 << 15,
+            max_bits: 0,
+            disable_cdf_update: true,
+            tape_mode: TAPE_REPLAY,
+            tape_rec: Vec::new(),
+            tape_src: tape,
+            tape_pos: 0,
+        }
+    }
+
+    #[cfg(feature = "decoder")]
+    /// The next tape entry of a replaying decoder.
+    #[inline]
+    fn tape_next(&mut self) -> Result<u32, Error> {
+        match self.tape_src.get(self.tape_pos) {
+            Some(&v) => {
+                self.tape_pos += 1;
+                Ok(u32::from(v))
+            }
+            None => Err(Error::UnexpectedEnd),
+        }
+    }
+
+    #[cfg(feature = "decoder")]
     /// Load partition bytes (inverted; `0xFF` past the partition)
     /// beneath the bits already in `value_reg` until at least 41 spare bits
     /// sit under the value field.
@@ -181,6 +268,7 @@ impl<'a> SymbolDecoder<'a> {
         self.refill_near_end(end);
     }
 
+    #[cfg(feature = "decoder")]
     /// [`Self::refill`] within eight bytes of the partition's end (and
     /// past it): one byte at a time.
     #[cold]
@@ -198,12 +286,14 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// `SymbolValue` — the top 16 bits of the register.
     #[inline]
     fn value(&self) -> u32 {
         (self.value_reg >> 48) as u32
     }
 
+    #[cfg(feature = "decoder")]
     /// The §8.2 bit position indicator: the partition bits `f()` has
     /// consumed (`8 * sz - SymbolMaxBits` while bits remain, `8 * sz`
     /// once the padding zeros take over).
@@ -237,6 +327,7 @@ impl<'a> SymbolDecoder<'a> {
         self.max_bits
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_symbol( cdf )` — §8.2.6 (symbol decode) followed by the
     /// §8.3 CDF update.
     ///
@@ -260,6 +351,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// [`Self::read_symbol`] over a CDF array of compile-time length
     /// `L = N + 1`.
     #[inline]
@@ -267,6 +359,9 @@ impl<'a> SymbolDecoder<'a> {
         &mut self,
         cdf: &mut [u16; L],
     ) -> Result<u32, Error> {
+        if self.tape_mode == TAPE_REPLAY {
+            return self.tape_next();
+        }
         let n = (L - 1) as u32;
         let value = self.value();
         let r8 = self.range >> 8;
@@ -297,11 +392,18 @@ impl<'a> SymbolDecoder<'a> {
         if !self.disable_cdf_update {
             adapt_cdf(cdf, symbol, n);
         }
+        if self.tape_mode == TAPE_RECORD {
+            self.tape_rec.push(symbol as u8);
+        }
         Ok(symbol)
     }
 
+    #[cfg(feature = "decoder")]
     /// [`Self::read_symbol`] at a run-time alphabet size.
     fn read_symbol_any(&mut self, cdf: &mut [u16]) -> Result<u32, Error> {
+        if self.tape_mode == TAPE_REPLAY {
+            return self.tape_next();
+        }
         // N = number of possible symbol values = cdf.len() - 1.
         let n = cdf.len() as u32 - 1;
         debug_assert!(n >= 1, "§8.2.6: N must be greater than 1");
@@ -344,10 +446,14 @@ impl<'a> SymbolDecoder<'a> {
         if !self.disable_cdf_update {
             update_cdf(cdf, symbol, n);
         }
+        if self.tape_mode == TAPE_RECORD {
+            self.tape_rec.push(symbol as u8);
+        }
 
         Ok(symbol)
     }
 
+    #[cfg(feature = "decoder")]
     /// Renormalise `SymbolRange` / `SymbolValue` after a §8.2.6 decode,
     /// reading the new bits from the bitstream (or §8.2.2 padding zeros
     /// once `SymbolMaxBits` is exhausted). The seven ordered steps of
@@ -390,6 +496,7 @@ impl<'a> SymbolDecoder<'a> {
         self.check_post_renorm_invariants()
     }
 
+    #[cfg(feature = "decoder")]
     /// Verify the two §8.2.6 post-renormalisation invariants.
     ///
     /// 1. `32768 ≤ SymbolRange ≤ 65535` — the §8.2.6 ordered steps 1
@@ -415,6 +522,7 @@ impl<'a> SymbolDecoder<'a> {
         Self::check_state_invariants(self.value(), self.range)
     }
 
+    #[cfg(feature = "decoder")]
     /// The two §8.2.6 invariants over an explicit `(SymbolValue,
     /// SymbolRange)` pair.
     fn check_state_invariants(value: u32, range: u32) -> Result<(), Error> {
@@ -429,6 +537,7 @@ impl<'a> SymbolDecoder<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_bool()` — §8.2.3 boolean decode.
     ///
     /// Decodes a pseudo-raw bit assuming equal probability for 0 and 1.
@@ -442,6 +551,9 @@ impl<'a> SymbolDecoder<'a> {
         // `cur( 0 ) = ( ( SymbolRange >> 8 ) * ( ( 1 << 14 ) >> 6 ) >> 1 )
         // + EC_MIN_PROB`, `cur( 1 ) = 0`; the CDF update is moot (the
         // array is discarded).
+        if self.tape_mode == TAPE_REPLAY {
+            return self.tape_next();
+        }
         let cur0 = (((self.range >> 8) * ((1u32 << 14) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
             + EC_MIN_PROB;
         let symbol = if self.value() >= cur0 {
@@ -453,9 +565,13 @@ impl<'a> SymbolDecoder<'a> {
             1
         };
         self.renormalize()?;
+        if self.tape_mode == TAPE_RECORD {
+            self.tape_rec.push(symbol as u8);
+        }
         Ok(symbol)
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_literal( n )` — §8.2.5.
     ///
     /// ```text
@@ -474,6 +590,7 @@ impl<'a> SymbolDecoder<'a> {
         Ok(x)
     }
 
+    #[cfg(feature = "decoder")]
     /// `NS( n )` — §4.10.10. The arithmetic-coded counterpart of `ns(n)`
     /// (§4.10.7): an unsigned non-symmetric integer in `0..n`, with the
     /// underlying bits decoded via `read_literal` (`L(..)`) instead of
@@ -499,6 +616,7 @@ impl<'a> SymbolDecoder<'a> {
         Ok((v << 1) - m + extra_bit)
     }
 
+    #[cfg(feature = "decoder")]
     /// `decode_subexp_bool( numSyms, k )` — §5.9.28 (bool variant).
     ///
     /// The arithmetic-coded subexponential code used by
@@ -544,6 +662,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// `decode_unsigned_subexp_with_ref_bool( mx, k, r )` — av1-spec
     /// p.108. The arithmetic-coded twin of §5.9.27
     /// `decode_unsigned_subexp_with_ref` (which reads `decode_subexp`
@@ -571,6 +690,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// `decode_signed_subexp_with_ref_bool( low, high, k, r )` —
     /// av1-spec p.108. The arithmetic-coded twin of §5.9.26
     /// `decode_signed_subexp_with_ref`. Returns a value in `low..high`.
@@ -711,6 +831,7 @@ fn adapt_cdf_slice(cdf: &mut [u16], symbol: u32, n: u32) {
     }
 }
 
+#[cfg(feature = "encoder")]
 /// Re-export of [`update_cdf`] for the encoder side
 /// ([`crate::encoder::symbol_writer::SymbolWriter`]) — the §8.3 update is
 /// shared between encode and decode, so both sides apply the exact same
@@ -724,6 +845,7 @@ pub(crate) fn update_cdf_for_encoder(cdf: &mut [u16], symbol: u32, n: u32) {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "decoder")]
     /// §8.2.2 byte-exact initialisation over a full 15-bit window.
     ///
     /// sz = 2 ⇒ numBits = Min(16, 15) = 15. buf = top 15 bits of the two
@@ -747,6 +869,7 @@ mod tests {
         assert_eq!(d.position(), 15);
     }
 
+    #[cfg(feature = "decoder")]
     /// §8.2.2 with sz = 1 ⇒ numBits = Min(8, 15) = 8, so the 8-bit buf is
     /// left-shifted by 7 to fill the 15-bit window.
     #[test]
@@ -761,6 +884,7 @@ mod tests {
         assert_eq!(d.position(), 8);
     }
 
+    #[cfg(feature = "decoder")]
     /// Hand-traced single §8.2.6 decode against a uniform binary CDF.
     ///
     /// We use the §8.2.3 boolean CDF [1<<14, 1<<15, 0] (N = 2). We feed
@@ -811,6 +935,7 @@ mod tests {
         assert_eq!(d.position(), 16);
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_bool` is `read_symbol` over the §8.2.3 fixed CDF; it must
     /// agree with the hand-traced decode above and never adapt across
     /// calls (a fresh CDF each call).
@@ -826,8 +951,65 @@ mod tests {
         assert_eq!(d.symbol_value(), 65515);
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_literal(n)` builds an n-bit value MSB first from n bool
     /// decodes. We assert it equals the documented composition.
+    /// r489 — a replayed tape hands out exactly the values the
+    /// recording decoder produced, leaves the CDFs alone, and ends
+    /// with `UnexpectedEnd`.
+    #[test]
+    fn tape_replay_reproduces_the_recorded_reads() {
+        let bytes: Vec<u8> = (0..96u32)
+            .map(|i| (i.wrapping_mul(151) ^ (i >> 2) ^ 0x5a) as u8)
+            .collect();
+        let fresh = || -> ([u16; 3], [u16; 5], [u16; 9]) {
+            (
+                [1 << 14, 1 << 15, 0],
+                [8000, 16000, 24000, 1 << 15, 0],
+                [4000, 8000, 12000, 16000, 20000, 24000, 28000, 1 << 15, 0],
+            )
+        };
+        let walk = |dec: &mut SymbolDecoder<'_>| -> Result<Vec<u32>, Error> {
+            let (mut c2, mut c4, mut c8) = fresh();
+            let mut out = Vec::new();
+            for round in 0..40u32 {
+                out.push(dec.read_symbol(&mut c2)?);
+                out.push(dec.read_symbol(&mut c4)?);
+                out.push(dec.read_symbol(&mut c8)?);
+                out.push(dec.read_bool()?);
+                out.push(dec.read_literal(1 + round % 5)?);
+                out.push(dec.read_ns(3 + round % 7)?);
+            }
+            Ok(out)
+        };
+        let mut rec = SymbolDecoder::init_symbol(&bytes, bytes.len(), false).unwrap();
+        rec.record_tape(0);
+        let want = walk(&mut rec).unwrap();
+        let tape = rec.take_tape();
+        assert!(!tape.is_empty());
+
+        // The plain decode of the same partition (no tape) agrees.
+        let mut plain = SymbolDecoder::init_symbol(&bytes, bytes.len(), false).unwrap();
+        assert_eq!(walk(&mut plain).unwrap(), want);
+
+        let mut rep = SymbolDecoder::replay(&tape);
+        assert_eq!(walk(&mut rep).unwrap(), want);
+        // The tape is spent: one more read of any kind fails.
+        assert_eq!(rep.read_bool(), Err(Error::UnexpectedEnd));
+        let (mut c2, _, mut c8) = fresh();
+        assert_eq!(rep.read_symbol(&mut c2), Err(Error::UnexpectedEnd));
+        assert_eq!(rep.read_symbol(&mut c8), Err(Error::UnexpectedEnd));
+
+        // A replay adapts nothing.
+        let mut rep = SymbolDecoder::replay(&tape);
+        let (mut c2, mut c4, mut c8) = fresh();
+        rep.read_symbol(&mut c2).unwrap();
+        rep.read_symbol(&mut c4).unwrap();
+        rep.read_symbol(&mut c8).unwrap();
+        assert_eq!((c2, c4, c8), fresh());
+    }
+
+    #[cfg(feature = "decoder")]
     #[test]
     fn read_literal_composes_bits_msb_first() {
         // Use a window that decodes to a known multi-bit literal. We
@@ -886,6 +1068,7 @@ mod tests {
         assert_eq!(cdf2[2], 32);
     }
 
+    #[cfg(feature = "decoder")]
     /// Adaptive multisymbol decode: decode the *same* CDF twice with
     /// updates enabled and confirm the CDF mutated between calls (the
     /// §8.3 adaptation actually runs through `read_symbol`), and that with
@@ -908,6 +1091,7 @@ mod tests {
         assert_eq!(cdf2, before2, "disable_cdf_update must leave CDF intact");
     }
 
+    #[cfg(feature = "decoder")]
     /// `read_ns` (NS(n), §4.10.10) mirrors the §4.10.7 ns(n) value table
     /// but over the arithmetic-coded literal path. For n = 1, w = 1 ⇒
     /// L(0) returns 0 ⇒ returns 0 with no bits consumed.
@@ -923,6 +1107,7 @@ mod tests {
         assert_eq!(d.position(), pos_before);
     }
 
+    #[cfg(feature = "decoder")]
     /// `decode_subexp_bool` with a small `numSyms` that hits the first-
     /// iteration uniform branch immediately. With k = 0, b2 = 0, a = 1,
     /// 3*a = 3; numSyms = 2 <= mk(0) + 3 ⇒ NS(2) decoded directly.
@@ -943,6 +1128,7 @@ mod tests {
         assert_eq!(d.position(), d2.position());
     }
 
+    #[cfg(feature = "decoder")]
     /// §8.2.4 exit accounting. After init with sz = 2 and no symbol
     /// decoding, SymbolMaxBits = 1; exit advances Max(0, 1) = 1 bit and
     /// leaves the position byte aligned at 16.
@@ -962,6 +1148,7 @@ mod tests {
         assert_eq!(padding_end % 8, 0);
     }
 
+    #[cfg(feature = "decoder")]
     /// §8.2.4 conformance gate: SymbolMaxBits < -14 is rejected. We drive
     /// SymbolMaxBits below -14 by repeated decodes on a tiny partition,
     /// then assert exit_symbol surfaces the error rather than panicking.
@@ -984,6 +1171,7 @@ mod tests {
         assert_eq!(d.exit_symbol().unwrap_err(), Error::SymbolExitUnderflow);
     }
 
+    #[cfg(feature = "decoder")]
     /// Decoding past the end of the byte buffer must succeed using the
     /// §8.2.2 padding zero bits (numBits clamps to 0 once SymbolMaxBits
     /// is exhausted) rather than returning UnexpectedEnd.
@@ -1001,6 +1189,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// §8.2.6 post-renormalisation invariant #1: `32768 ≤ SymbolRange ≤
     /// 65535`. We sweep a few different starting byte windows + a
     /// boolean-CDF mix and confirm the range stays in the top half of
@@ -1027,6 +1216,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// §8.2.6 post-renormalisation invariant #2: `SymbolValue <
     /// SymbolRange`. Same sweep as above, asserting the ordering on
     /// every step.
@@ -1053,6 +1243,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// Direct unit test of [`SymbolDecoder::check_post_renorm_invariants`]
     /// on a hand-constructed in-range state and on each of the three
     /// out-of-range edges (`range < 32768`, `range > 65535`,
@@ -1081,6 +1272,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "decoder")]
     /// The §8.2.6 invariants must hold across the *full* sequence of a
     /// non-boolean adaptive CDF decode (4-symbol CDF with §8.3 update
     /// enabled). This is the closest reproducible analogue of the

@@ -36,25 +36,25 @@
 //! Spec provenance: `docs/video/av1/av1-spec.txt` §5.9, §5.10, §5.11,
 //! §7.4, §7.12.2, §7.14, §7.15, §7.16, §7.17, §7.18.
 
-use super::ref_planes::{RefPlanes, RefPlanesWriter};
+use super::ref_planes::{RefPlanes, RefPlanesBuilder, RefPlanesWriter};
 use crate::Error;
 use crate::cdf::RefRowSources;
 use crate::cdf::{
     FrameInterOrderHints, InterFrameContext, InterWalkPixels, MotionFieldMvs, PartitionWalker,
     QuantizerParams, TileCdfContext, TileDecodeParams, TileGeometry,
 };
-use crate::encoder::ivf::IvfReader;
-use crate::encoder::tile_group_obu::{TilePayload, parse_tile_group_obu_body};
 use crate::film_grain::film_grain_synthesis;
 use crate::frame_header::{
     FrameHeader, NUM_REF_FRAMES, PRIMARY_REF_NONE, RefInfo, parse_frame_header_with_refs,
 };
-use crate::inter_pred::get_relative_dist;
+use crate::inter_pred::{RefSamples, get_relative_dist};
+use crate::ivf::IvfReader;
 use crate::loop_filter::PlaneBuffer;
 use crate::obu::{ObuIter, ObuType};
 use crate::platform::StageClock;
 use crate::sequence_header::{SequenceHeader, parse_sequence_header};
 use crate::symbol_decoder::SymbolDecoder;
+use crate::tile_group::{TilePayload, parse_tile_group_obu_body};
 use crate::uncompressed_header_tail::{
     ALTREF_FRAME, LAST_FRAME, MAX_SEGMENTS, SEG_LVL_ALT_Q, SEG_LVL_SKIP, SegmentationParams,
 };
@@ -195,6 +195,16 @@ struct SpecRefSlot {
 #[derive(Debug, Clone)]
 struct SpecRefState {
     info: RefInfo,
+    /// r489 — the session's film-grain opt-out (see
+    /// [`SpecDecodeSession::set_film_grain`]).
+    skip_grain: bool,
+    /// r489 — the session's inter tile-parallel opt-out (see
+    /// [`SpecDecodeSession::set_inter_tile_parallel`]).
+    serial_inter_tiles: bool,
+    /// r489 — the session's worker-turn gate when this frame decodes
+    /// on a frame worker (see [`tile_walk_workers`]); `None` for a
+    /// frame decoded in line.
+    tile_turns: Option<Arc<Gate>>,
     /// r453 — `Arc`-shared: §7.20 stores the SAME immutable payload
     /// into every slot `refresh_frame_flags` selects (and the §7.21
     /// show-existing re-store copies a stored one wholesale), so an
@@ -276,6 +286,12 @@ impl SlotCell {
 struct SessionRefs {
     info: RefInfo,
     slots: [Option<Arc<SlotCell>>; NUM_REF_FRAMES as usize],
+    /// r489 — output frames WITHOUT §7.18.3 film-grain synthesis (the
+    /// session's opt-out; `false` is the conformant output).
+    skip_grain: bool,
+    /// r489 — reconstruct the tiles of an inter frame one after the
+    /// other even under a worker budget.
+    serial_inter_tiles: bool,
 }
 
 impl SessionRefs {
@@ -283,6 +299,8 @@ impl SessionRefs {
         Self {
             info: RefInfo::default(),
             slots: Default::default(),
+            skip_grain: false,
+            serial_inter_tiles: false,
         }
     }
 
@@ -298,6 +316,9 @@ impl SessionRefs {
         Ok(SpecRefState {
             info: self.info.clone(),
             slots,
+            skip_grain: self.skip_grain,
+            serial_inter_tiles: self.serial_inter_tiles,
+            tile_turns: None,
         })
     }
 }
@@ -357,6 +378,72 @@ impl Gate {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.inside -= 1;
         self.changed.notify_all();
+    }
+
+    /// Enter without waiting: `false` when `limit` are inside.
+    fn try_enter(&self, limit: usize) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.inside >= limit.max(1) {
+            return false;
+        }
+        g.inside += 1;
+        true
+    }
+}
+
+/// r489 — the worker turns a frame's tile walk holds beyond the
+/// frame's own (see [`tile_walk_workers`]); returned when dropped.
+struct TileTurns {
+    gate: Option<Arc<Gate>>,
+    held: usize,
+}
+
+impl Drop for TileTurns {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            for _ in 0..self.held {
+                gate.leave();
+            }
+        }
+    }
+}
+
+/// r489 — how many workers a frame may walk its tiles on, inside the
+/// session's budget. A frame decoded in line (no frame workers) has
+/// the whole budget. A frame decoding on a frame worker already holds
+/// one turn of the budget; it takes — without waiting — as many of the
+/// turns that are free right now as it has further tiles, and walks on
+/// `1 + taken` workers, so the frames in flight never run more than
+/// `threads` threads between them. The turns are taken only once the
+/// frame's references are all decoding (each holds its own turn until
+/// it is done), so holding them can stall no frame this one waits on.
+fn tile_walk_workers(
+    refs: Option<&SpecRefState>,
+    threads: usize,
+    tiles: usize,
+) -> (usize, TileTurns) {
+    let want = threads.min(tiles).max(1);
+    match refs.and_then(|r| r.tile_turns.as_ref()) {
+        Some(gate) => {
+            let mut held = 0usize;
+            while 1 + held < want && gate.try_enter(threads) {
+                held += 1;
+            }
+            (
+                1 + held,
+                TileTurns {
+                    gate: Some(Arc::clone(gate)),
+                    held,
+                },
+            )
+        }
+        None => (
+            want,
+            TileTurns {
+                gate: None,
+                held: 0,
+            },
+        ),
     }
 }
 
@@ -491,8 +578,9 @@ pub struct PendingSpecFrame(PendingState, (u32, u32));
 enum PendingState {
     Done(Result<SpecFrame, Error>),
     Running(std::thread::JoinHandle<Result<SpecFrame, Error>>),
-    /// A §7.21 `show_existing_frame` output of a slot still decoding.
-    Existing(Arc<SlotCell>, Box<SequenceHeader>),
+    /// A §7.21 `show_existing_frame` output of a slot still decoding
+    /// (the flag is the session's film-grain opt-out).
+    Existing(Arc<SlotCell>, Box<SequenceHeader>, bool),
 }
 
 impl PendingSpecFrame {
@@ -514,7 +602,7 @@ impl PendingSpecFrame {
         match &self.0 {
             PendingState::Done(_) => true,
             PendingState::Running(h) => h.is_finished(),
-            PendingState::Existing(cell, _) => cell.is_complete(),
+            PendingState::Existing(cell, _, _) => cell.is_complete(),
         }
     }
 
@@ -528,9 +616,9 @@ impl PendingSpecFrame {
                 Ok(r) => r,
                 Err(panic) => std::panic::resume_unwind(panic),
             },
-            PendingState::Existing(cell, seq) => cell
+            PendingState::Existing(cell, seq, skip_grain) => cell
                 .wait()
-                .and_then(|slot| output_existing_frame(&slot, &seq)),
+                .and_then(|slot| output_existing_frame(&slot, &seq, skip_grain)),
         });
     }
 
@@ -582,6 +670,8 @@ fn decode_or_defer(
         let mut reads = SessionRefs {
             info: refs.info.clone(),
             slots: Default::default(),
+            skip_grain: refs.skip_grain,
+            serial_inter_tiles: refs.serial_inter_tiles,
         };
         for (i, (dst, src)) in reads.slots.iter_mut().zip(refs.slots.iter()).enumerate() {
             if (mask >> i) & 1 != 0 {
@@ -606,10 +696,11 @@ fn decode_or_defer(
             let mut guard = guard;
             let resolved = reads.resolve(mask);
             drop(reads);
-            let result = resolved.and_then(|snapshot| {
+            let result = resolved.and_then(|mut snapshot| {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(Error::PartitionWalkOutOfRange);
                 }
+                snapshot.tile_turns = Some(Arc::clone(&running));
                 let mut st = DecodeStageTimings::default();
                 let cell = guard
                     .cell
@@ -643,8 +734,11 @@ fn decode_or_defer(
                     if cancelled.load(Ordering::Acquire) {
                         return Err(Error::PartitionWalkOutOfRange);
                     }
-                    let (planes, writer) =
-                        RefPlanes::with_writer(dims, u32::from(seq.color_config.subsampling_y));
+                    let (planes, writer) = RefPlanes::with_writer(
+                        dims,
+                        u32::from(seq.color_config.subsampling_y),
+                        bit_depth == 8,
+                    );
                     let mut publish = |meta: FrameMeta| {
                         cell.fulfil(Ok(slot_payload(&fh, Arc::clone(&planes), meta, bit_depth)));
                     };
@@ -659,6 +753,7 @@ fn decode_or_defer(
                             writer,
                             on_meta: Some(&mut publish),
                             mfmvs: None,
+                            tapes: None,
                         },
                     )
                 } else {
@@ -690,8 +785,11 @@ fn decode_or_defer(
                     if cancelled.load(Ordering::Acquire) {
                         return Err(Error::PartitionWalkOutOfRange);
                     }
-                    let (planes, writer) =
-                        RefPlanes::with_writer(dims, u32::from(seq.color_config.subsampling_y));
+                    let (planes, writer) = RefPlanes::with_writer(
+                        dims,
+                        u32::from(seq.color_config.subsampling_y),
+                        bit_depth == 8,
+                    );
                     cell.fulfil(Ok(slot_payload(
                         &fh,
                         Arc::clone(&planes),
@@ -709,6 +807,7 @@ fn decode_or_defer(
                             writer,
                             on_meta: None,
                             mfmvs: parsed.mfmvs,
+                            tapes: parsed.tapes,
                         },
                     )
                 }
@@ -812,6 +911,9 @@ struct DecodedFrameInternal {
     /// r481 — a syntax-only walk's §7.9 motion field (projected once:
     /// the full walk of the same frame reuses it).
     mfmvs: Option<MotionFieldMvs>,
+    /// r489 — a syntax-only walk's symbol tapes, one per tile (the
+    /// full walk of the same frame replays them).
+    tapes: Option<Vec<Vec<u8>>>,
 }
 
 /// How [`decode_frame_spec_tiles`] runs one frame.
@@ -828,6 +930,10 @@ enum FrameMode<'m> {
         on_meta: Option<&'m mut dyn FnMut(FrameMeta)>,
         /// The §7.9 motion field the frame's syntax-only walk projected.
         mfmvs: Option<MotionFieldMvs>,
+        /// r489 — the symbol tapes the frame's syntax-only walk
+        /// recorded, one per tile: the walk replays them instead of
+        /// decoding the tiles a second time.
+        tapes: Option<Vec<Vec<u8>>>,
     },
 }
 
@@ -897,7 +1003,7 @@ pub fn decode_frame_spec(
 fn parse_tile_group_body_with_ti(
     ti: &crate::tile_info::TileInfo,
     body: &[u8],
-) -> Result<crate::encoder::tile_group_obu::ParsedTileGroup, Error> {
+) -> Result<crate::tile_group::ParsedTileGroup, Error> {
     let ceil_log2 = |v: u32| -> u32 {
         if v <= 1 {
             0
@@ -982,14 +1088,20 @@ fn decode_frame_spec_tiles(
         FrameMode::Recon { ref on_meta, .. } => on_meta.is_some(),
         FrameMode::Full => fh.refresh_frame_flags != 0,
     };
-    let (mut writer, mut on_meta, projected_mfmvs) = match mode {
+    let (mut writer, mut on_meta, projected_mfmvs, tapes) = match mode {
         FrameMode::Recon {
             writer,
             on_meta,
             mfmvs,
-        } => (Some(writer), on_meta, mfmvs),
-        _ => (None, None, None),
+            tapes,
+        } => (Some(writer), on_meta, mfmvs, tapes),
+        _ => (None, None, None, None),
     };
+    // A tape set that does not cover the frame's tiles is ignored (the
+    // tiles are decoded again).
+    let tapes = tapes.filter(|t| t.len() == tiles.len());
+    // r489 — the tapes a syntax-only walk records, by tile.
+    let mut recorded: Vec<Vec<u8>> = Vec::new();
     if fh.show_existing_frame {
         // §7.21 output-existing path is the caller's (no tile group).
         return Err(Error::PartitionWalkOutOfRange);
@@ -1221,7 +1333,7 @@ fn decode_frame_spec_tiles(
     // stream only references `RefValid` slots).
     let dummy_plane: Vec<u16> = vec![0u16; 64];
     let dummy_entry = || RefFrameStoreEntry {
-        plane: &dummy_plane,
+        plane: RefSamples::U16(&dummy_plane),
         stride: 8,
         upscaled_width: 8,
         width: 8,
@@ -1267,10 +1379,10 @@ fn decode_frame_spec_tiles(
                         // internally); only the buffer + stride are in
                         // this plane's own sample units.
                         let (lw, lh) = dims[0];
-                        let samples: &[u16] = if row_sources.slots[slot].is_some() {
-                            &[]
+                        let samples = if row_sources.slots[slot].is_some() {
+                            RefSamples::U16(&[])
                         } else {
-                            s.planes.full(plane).unwrap_or(&[])
+                            s.planes.full(plane).unwrap_or(RefSamples::U16(&[]))
                         };
                         RefFrameStoreEntry {
                             plane: samples,
@@ -1535,6 +1647,7 @@ fn decode_frame_spec_tiles(
             mf_mvs: Vec<i16>,
             segment_ids: Vec<i32>,
             cdfs: Box<TileCdfContext>,
+            tape: Vec<u8>,
         }
         let next = AtomicUsize::new(0);
         let parse_one = |local: &mut PartitionWalker, t: usize| -> Result<TileMeta, Error> {
@@ -1551,6 +1664,7 @@ fn decode_frame_spec_tiles(
             let tile = &tiles[t];
             let mut decoder =
                 SymbolDecoder::init_symbol(&tile.bytes, tile.bytes.len(), fh.disable_cdf_update)?;
+            decoder.record_tape(tile.bytes.len() * 2);
             let mut cdfs = frame_start_cdfs.as_ref().clone();
             local.decode_tile_syntax_with_lr(
                 &mut decoder,
@@ -1561,6 +1675,7 @@ fn decode_frame_spec_tiles(
                 &quant,
                 dq.delta_q_present,
             )?;
+            let tape = decoder.take_tape();
             let (r0, r1, c0, c1) = (
                 geom.mi_row_start,
                 geom.mi_row_end,
@@ -1574,6 +1689,7 @@ fn decode_frame_spec_tiles(
                 mf_mvs: Vec::with_capacity(n * 2),
                 segment_ids: Vec::with_capacity(n),
                 cdfs: Box::new(cdfs),
+                tape,
             };
             let (raw_refs, raw_mvs, segs) = (local.ref_frames(), local.mvs(), local.segment_ids());
             for r in r0..r1 {
@@ -1642,7 +1758,8 @@ fn decode_frame_spec_tiles(
         let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
         results.sort_by_key(|(t, _)| *t);
         for (t, out) in results {
-            let m = out?;
+            let mut m = out?;
+            recorded.push(std::mem::take(&mut m.tape));
             let (r0, r1, c0, c1) = m.rect;
             let w = (c1 - c0) as usize;
             for (k, r) in (r0..r1).enumerate() {
@@ -1677,10 +1794,26 @@ fn decode_frame_spec_tiles(
                 grain_params: effective_grain,
             }),
             mfmvs: Some(mfmvs),
+            tapes: Some(recorded),
         });
     }
 
-    let tile_parallel = threads > 1 && tiles.len() > 1 && !fh.allow_intrabc;
+    let tile_parallel_candidate = threads > 1
+        && tiles.len() > 1
+        && !fh.allow_intrabc
+        && !refs.is_some_and(|r| r.serial_inter_tiles && is_inter_frame);
+    let (tile_workers, tile_turns) = if tile_parallel_candidate {
+        tile_walk_workers(refs, threads, tiles.len())
+    } else {
+        (
+            1,
+            TileTurns {
+                gate: None,
+                held: 0,
+            },
+        )
+    };
+    let tile_parallel = tile_parallel_candidate && tile_workers > 1;
     let mut walker = if tile_parallel && !parse_only && pipeline.is_none() {
         PartitionWalker::new_for_tile_stitch(mi_rows, mi_cols)
             .ok_or(Error::PartitionWalkOutOfRange)?
@@ -1710,11 +1843,14 @@ fn decode_frame_spec_tiles(
 
     let mut parallel_meta: Option<(Vec<i8>, Vec<i16>, Vec<i32>)> = None;
     if tile_parallel {
-        let worker_count = threads.min(tiles.len());
+        let worker_count = tile_workers;
+        let _tile_turns = tile_turns;
         let lr_walk_ref = if lr.uses_lr { Some(&lr_walk) } else { None };
         let ictx_ref = ictx.as_ref();
         let row_sources_ref = row_sources_arc.as_ref();
-        type TileJobSlot = Mutex<Option<Result<(PartitionWalker, Box<TileCdfContext>), Error>>>;
+        let tapes_ref = tapes.as_ref();
+        type TileJobSlot =
+            Mutex<Option<Result<(PartitionWalker, Box<TileCdfContext>, Vec<u8>), Error>>>;
         let out_slots: Vec<TileJobSlot> = (0..tiles.len()).map(|_| Mutex::new(None)).collect();
         // LPT scheduling: `ScopedBatch::run_one` pops from the back, so order
         // ascending by tile byte length to start the heaviest tiles first.
@@ -1741,50 +1877,63 @@ fn decode_frame_spec_tiles(
             let base_q = i32::from(qp.base_q_idx);
             let delta_q = dq.delta_q_present;
             tile_jobs.push(Box::new(move || {
-                let res = (|| -> Result<(PartitionWalker, Box<TileCdfContext>), Error> {
-                    let (h4, w4) = (r1 - r0, c1 - c0);
-                    let mut local = PartitionWalker::new(
-                        h4,
-                        w4,
-                        TileGeometry {
+                let res =
+                    (|| -> Result<(PartitionWalker, Box<TileCdfContext>, Vec<u8>), Error> {
+                        let (h4, w4) = (r1 - r0, c1 - c0);
+                        let mut local = PartitionWalker::new(
+                            h4,
+                            w4,
+                            TileGeometry {
+                                mi_row_start: 0,
+                                mi_row_end: h4,
+                                mi_col_start: 0,
+                                mi_col_end: w4,
+                            },
+                        )
+                        .ok_or(Error::PartitionWalkOutOfRange)?;
+                        local.set_tile_origin(r0, c0, mi_rows, mi_cols);
+                        local.set_parse_only(parse_only);
+                        local.set_keep_residual_readouts(false);
+                        if let Some(rs) = row_sources_ref {
+                            local.set_ref_rows(Some(Arc::clone(rs)));
+                        }
+                        local.begin_tile(TileGeometry {
                             mi_row_start: 0,
                             mi_row_end: h4,
                             mi_col_start: 0,
                             mi_col_end: w4,
-                        },
-                    )
-                    .ok_or(Error::PartitionWalkOutOfRange)?;
-                    local.set_tile_origin(r0, c0, mi_rows, mi_cols);
-                    local.set_parse_only(parse_only);
-                    local.set_keep_residual_readouts(false);
-                    if let Some(rs) = row_sources_ref {
-                        local.set_ref_rows(Some(Arc::clone(rs)));
-                    }
-                    local.begin_tile(TileGeometry {
-                        mi_row_start: 0,
-                        mi_row_end: h4,
-                        mi_col_start: 0,
-                        mi_col_end: w4,
-                    });
-                    local.set_current_q_index(base_q);
-                    let mut decoder =
-                        SymbolDecoder::init_symbol(&tile.bytes, tile.bytes.len(), disable_cdf)?;
-                    let mut cdfs = frame_start_ref.clone();
-                    local.decode_tile_syntax_with_lr(
-                        &mut decoder,
-                        &mut cdfs,
-                        params_ref,
-                        lr_walk_ref,
-                        ictx_ref,
-                        quant_ref,
-                        delta_q,
-                    )?;
-                    Ok((local, Box::new(cdfs)))
-                })();
+                        });
+                        local.set_current_q_index(base_q);
+                        let mut decoder = match tapes_ref {
+                            Some(t) => SymbolDecoder::replay(&t[tile_num]),
+                            None => SymbolDecoder::init_symbol(
+                                &tile.bytes,
+                                tile.bytes.len(),
+                                disable_cdf,
+                            )?,
+                        };
+                        if parse_only {
+                            decoder.record_tape(tile.bytes.len() * 2);
+                        }
+                        let mut cdfs = frame_start_ref.clone();
+                        local.decode_tile_syntax_with_lr(
+                            &mut decoder,
+                            &mut cdfs,
+                            params_ref,
+                            lr_walk_ref,
+                            ictx_ref,
+                            quant_ref,
+                            delta_q,
+                        )?;
+                        Ok((local, Box::new(cdfs), decoder.take_tape()))
+                    })();
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             }));
         }
         crate::loop_filter::run_jobs(worker_count, tile_jobs);
+        if parse_only {
+            recorded.resize(tiles.len(), Vec::new());
+        }
         let mut by_row: Vec<crate::cdf::TileRowBatch> = (0..ti.tile_rows as usize)
             .map(|tr| {
                 (
@@ -1799,7 +1948,10 @@ fn decode_frame_spec_tiles(
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner())
                 .ok_or(Error::PartitionWalkOutOfRange)?;
-            let (local, cdfs) = out?;
+            let (local, cdfs, tape) = out?;
+            if parse_only {
+                recorded[t] = tape;
+            }
             let tile_row = (t as u32) / ti.tile_cols;
             let tile_col = (t as u32) % ti.tile_cols;
             let (r0, r1) = (
@@ -1845,6 +1997,8 @@ fn decode_frame_spec_tiles(
         if let Some(p) = pipeline.as_mut() {
             p.advance(&mut walker, mi_rows)?;
         }
+    } else {
+        drop(tile_turns);
     }
     for (tile_num, tile) in tiles.iter().enumerate() {
         if tile_parallel {
@@ -1865,8 +2019,15 @@ fn decode_frame_spec_tiles(
         // `delta_q_present` stream dequantised against a garbage
         // base).
         walker.set_current_q_index(i32::from(qp.base_q_idx));
-        let mut decoder =
-            SymbolDecoder::init_symbol(&tile.bytes, tile.bytes.len(), fh.disable_cdf_update)?;
+        let mut decoder = match tapes.as_ref() {
+            Some(t) => SymbolDecoder::replay(&t[tile_num]),
+            None => {
+                SymbolDecoder::init_symbol(&tile.bytes, tile.bytes.len(), fh.disable_cdf_update)?
+            }
+        };
+        if parse_only {
+            decoder.record_tape(tile.bytes.len() * 2);
+        }
         let mut cdfs = frame_start_cdfs.as_ref().clone();
         // The rows of a tile row are complete across the frame once its
         // last tile column has walked them.
@@ -1884,6 +2045,9 @@ fn decode_frame_spec_tiles(
                 _ => Ok(()),
             },
         )?;
+        if parse_only {
+            recorded.push(decoder.take_tape());
+        }
         if !fh.disable_frame_end_update_cdf && tile_num as u32 == ti.context_update_tile_id {
             end_cdfs = Some(Box::new(cdfs));
         }
@@ -1964,6 +2128,7 @@ fn decode_frame_spec_tiles(
             ref_planes: None,
             meta,
             mfmvs: Some(mfmvs),
+            tapes: Some(recorded),
         });
     }
     // r481 — the frame-parallel decode stores the slot now: a later
@@ -1973,6 +2138,12 @@ fn decode_frame_spec_tiles(
         && let Some(m) = meta.take()
     {
         cb(m);
+    }
+    // r489 — a replayed walk adapted no CDF: its frame-end state is
+    // not the §8.4 payload (the syntax-only walk that recorded the
+    // tapes already published the real one).
+    if tapes.is_some() {
+        meta = None;
     }
     let mut pipelined_planes: Option<Arc<RefPlanes>> = None;
     if let Some(p) = pipeline.take() {
@@ -1986,8 +2157,11 @@ fn decode_frame_spec_tiles(
     // `RefPlanes`, drop the walker before narrowing (freeing `CurrFrame`
     // and all per-mi grids immediately) and skip output narrowing on
     // hidden frames.
+    let skip_grain_early = refs.is_some_and(|r| r.skip_grain);
     if let Some(ref rp) = pipelined_planes
-        && (!fh.show_frame || !effective_grain.as_ref().is_some_and(|g| g.apply_grain))
+        && (!fh.show_frame
+            || skip_grain_early
+            || !effective_grain.as_ref().is_some_and(|g| g.apply_grain))
     {
         drop(walker);
         let plane_dims = rp.dims().to_vec();
@@ -1999,11 +2173,14 @@ fn decode_frame_spec_tiles(
             let num_planes = cc.num_planes as usize;
             let mut out = Vec::with_capacity(num_planes);
             for plane in 0..num_planes {
-                let buf = rp.readable(plane);
-                if cc.bit_depth == 8 {
-                    out.push(buf.iter().map(|&v| v.min(255) as u8).collect());
-                } else {
-                    out.push(le_bytes(buf.iter().map(|&v| v.min(max_val)), buf.len()));
+                match rp.readable(plane) {
+                    RefSamples::U8(s) => out.push(s.to_vec()),
+                    RefSamples::U16(s) if cc.bit_depth == 8 => {
+                        out.push(s.iter().map(|&v| v.min(255) as u8).collect());
+                    }
+                    RefSamples::U16(s) => {
+                        out.push(le_bytes(s.iter().map(|&v| v.min(max_val)), s.len()));
+                    }
                 }
             }
             stages.output += t_out.elapsed();
@@ -2020,6 +2197,7 @@ fn decode_frame_spec_tiles(
             ref_planes: pipelined_planes,
             meta,
             mfmvs: None,
+            tapes: None,
         });
     }
 
@@ -2440,24 +2618,29 @@ fn decode_frame_spec_tiles(
     };
     // The §7.20 store copy of one plane: into the writer's planes
     // (frame-parallel decode, published at the end of the frame) or a
-    // moved buffer (zero-copy on the no-grain path).
-    let mut stored: Vec<Vec<u16>> = Vec::new();
+    // fresh buffer.
+    // An 8-bit picture is stored a byte per sample.
+    let mut stored = RefPlanesBuilder::new(cc.bit_depth == 8);
     let mut store = |plane: usize, buf: &[u16]| {
         if !store_planes {
             return;
         }
         if let Some(w) = writer.as_mut() {
-            let rows = ref_plane_dims[plane].1 as usize;
-            let dst = w.rows_mut(plane, 0, rows);
-            let n = dst.len().min(buf.len());
-            dst[..n].copy_from_slice(&buf[..n]);
+            let (width, rows) = ref_plane_dims[plane];
+            let width = width as usize;
+            let rows = (rows as usize).min(buf.len().checked_div(width).unwrap_or(0));
+            w.write_rows(plane, 0, rows, buf, width);
         } else {
-            stored.push(buf.to_vec());
+            stored.push(buf);
         }
     };
 
+    // r489 — the session's opt-out: the frame is output as stored
+    // (the §7.20 store and the saved grain state are unaffected, so the
+    // decode of every later frame is the same either way).
+    let skip_grain = refs.is_some_and(|r| r.skip_grain);
     let planes: Vec<Vec<u8>> = match effective_grain.as_ref() {
-        Some(fg) if fg.apply_grain => {
+        Some(fg) if fg.apply_grain && !skip_grain => {
             // Grain needs every plane at once (chroma scaling reads
             // luma): store first, synthesise, then narrow.
             for (plane, b) in plane_bufs.iter().enumerate() {
@@ -2503,18 +2686,9 @@ fn decode_frame_spec_tiles(
                 Vec::new()
             };
             for (plane, buf) in plane_bufs.into_iter().enumerate() {
+                store(plane, &buf);
                 if fh.show_frame {
                     planes.push(narrow(&buf));
-                }
-                if store_planes {
-                    if let Some(w) = writer.as_mut() {
-                        let rows = ref_plane_dims[plane].1 as usize;
-                        let dst = w.rows_mut(plane, 0, rows);
-                        let n = dst.len().min(buf.len());
-                        dst[..n].copy_from_slice(&buf[..n]);
-                    } else {
-                        stored.push(buf);
-                    }
                 }
             }
             stages.ref_store += t_ref.elapsed();
@@ -2530,7 +2704,7 @@ fn decode_frame_spec_tiles(
             w.finish();
             Some(planes)
         }
-        None if store_planes => Some(RefPlanes::complete(stored, ref_plane_dims, sub_y_store)),
+        None if store_planes => Some(stored.finish(ref_plane_dims, sub_y_store)),
         None => None,
     };
 
@@ -2547,6 +2721,7 @@ fn decode_frame_spec_tiles(
         ref_planes,
         meta,
         mfmvs: None,
+        tapes: None,
     })
 }
 
@@ -2793,6 +2968,45 @@ impl SpecDecodeSession {
         }
     }
 
+    /// r489 — film-grain synthesis on the output frames. `true` (the
+    /// default) is the conformant output: §7.18.3 runs on every shown
+    /// frame whose header (or §7.21 slot) carries `apply_grain = 1`.
+    /// `false` outputs those frames as stored — the pre-grain
+    /// reconstruction, exactly the samples the §7.20 reference store
+    /// holds — and skips the synthesis work. Grain is applied to the
+    /// output copy only, so the reference chain, and with it every
+    /// other decoded sample, is the same under both settings. Takes
+    /// effect from the next temporal unit.
+    pub fn set_film_grain(&mut self, apply: bool) {
+        self.refs.skip_grain = !apply;
+    }
+
+    /// Whether output frames carry §7.18.3 film grain (see
+    /// [`Self::set_film_grain`]).
+    #[must_use]
+    pub fn film_grain(&self) -> bool {
+        !self.refs.skip_grain
+    }
+
+    /// r489 — tile-parallel reconstruction of INTER frames under the
+    /// worker budget. `true` (the default) is the faster setting: a
+    /// multi-tile inter frame walks its tiles on the worker turns that
+    /// are free when its reconstruction starts, each tile worker on a
+    /// frame-scope walk state of its own. `false` reconstructs the
+    /// tiles of an inter frame one after the other on the frame's one
+    /// walk state — the frame-level and in-loop-filter parallelism
+    /// stay. The decoded samples are identical either way.
+    pub fn set_inter_tile_parallel(&mut self, parallel: bool) {
+        self.refs.serial_inter_tiles = !parallel;
+    }
+
+    /// Whether inter frames reconstruct their tiles on workers (see
+    /// [`Self::set_inter_tile_parallel`]).
+    #[must_use]
+    pub fn inter_tile_parallel(&self) -> bool {
+        !self.refs.serial_inter_tiles
+    }
+
     /// r475 — grant the session a worker budget: a multi-tile frame
     /// decodes its tiles `threads`-wide (the post-filters by row
     /// band), byte-identical to the serial decode for any budget.
@@ -2993,7 +3207,10 @@ impl SpecDecodeSession {
     pub fn reset_references(&mut self) {
         self.jobs.cancel();
         self.jobs = FrameJobs::default();
+        let (skip_grain, serial_inter_tiles) = (self.refs.skip_grain, self.refs.serial_inter_tiles);
         self.refs = SessionRefs::new();
+        self.refs.skip_grain = skip_grain;
+        self.refs.serial_inter_tiles = serial_inter_tiles;
     }
 
     /// The §5.5 sequence header the session currently holds (the most
@@ -3106,7 +3323,7 @@ fn split_decoded(
         meta,
         ..
     } = decoded;
-    let planes = ref_planes.unwrap_or_else(|| RefPlanes::complete(Vec::new(), Vec::new(), 0));
+    let planes = ref_planes.unwrap_or_else(|| RefPlanes::complete(&[], Vec::new(), 0, false));
     let meta = meta.ok_or(Error::PartitionWalkOutOfRange)?;
     let payload = slot_payload(fh, planes, meta, frame.bit_depth);
     Ok((frame, payload))
@@ -3150,19 +3367,30 @@ fn slot_payload(
 /// runs `load_grain_params( frame_to_show_map_idx )` when
 /// `film_grain_params_present == 1`; the stored planes themselves stay
 /// grain-free).
-fn output_existing_frame(slot: &SpecRefSlot, seq: &SequenceHeader) -> Result<SpecFrame, Error> {
+fn output_existing_frame(
+    slot: &SpecRefSlot,
+    seq: &SequenceHeader,
+    skip_grain: bool,
+) -> Result<SpecFrame, Error> {
     slot.planes.wait_complete()?;
     let dims = slot.planes.dims();
-    let stored: Vec<&[u16]> = (0..dims.len())
-        .map(|p| slot.planes.full(p).unwrap_or(&[]))
+    let stored: Vec<RefSamples<'_>> = (0..dims.len())
+        .map(|p| slot.planes.full(p).unwrap_or(RefSamples::U16(&[])))
         .collect();
     // §7.18.3 on the OUTPUT copy only.
     let mut grain_bufs: Option<Vec<Vec<u16>>> = None;
     if seq.film_grain_params_present
+        && !skip_grain
         && let Some(fg) = slot.grain_params.as_ref()
         && fg.apply_grain
     {
-        let mut bufs: Vec<Vec<u16>> = stored.iter().map(|p| p.to_vec()).collect();
+        let mut bufs: Vec<Vec<u16>> = stored
+            .iter()
+            .map(|p| match p {
+                RefSamples::U8(s) => s.iter().map(|&v| u16::from(v)).collect(),
+                RefSamples::U16(s) => s.to_vec(),
+            })
+            .collect();
         let cc = &seq.color_config;
         let mut views: Vec<PlaneBuffer<'_, u16>> = Vec::with_capacity(bufs.len());
         for (buf, &(pw, ph)) in bufs.iter_mut().zip(dims.iter()) {
@@ -3197,12 +3425,13 @@ fn output_existing_frame(slot: &SpecRefSlot, seq: &SequenceHeader) -> Result<Spe
             .collect(),
         None => stored
             .iter()
-            .map(|p| {
-                if slot.bit_depth == 8 {
-                    p.iter().map(|&v| v.min(255) as u8).collect()
-                } else {
-                    le_bytes(p.iter().copied(), p.len())
+            .map(|p| match *p {
+                // A byte-per-sample store is the 8-bit output as it is.
+                RefSamples::U8(s) => s.to_vec(),
+                RefSamples::U16(s) if slot.bit_depth == 8 => {
+                    s.iter().map(|&v| v.min(255) as u8).collect()
                 }
+                RefSamples::U16(s) => le_bytes(s.iter().copied(), s.len()),
             })
             .collect(),
     };
@@ -3329,13 +3558,18 @@ fn decode_temporal_unit_spec(
                         .ok_or(Error::PartitionWalkOutOfRange)?;
                     if jobs.is_some() && threads > 1 {
                         out.push(PendingSpecFrame(
-                            PendingState::Existing(Arc::clone(&cell), Box::new(s.clone())),
+                            PendingState::Existing(
+                                Arc::clone(&cell),
+                                Box::new(s.clone()),
+                                refs.skip_grain,
+                            ),
                             (refs.info.upscaled_width[idx], refs.info.frame_height[idx]),
                         ));
                     } else {
                         out.push(PendingSpecFrame::ready(output_existing_frame(
                             &*cell.wait()?,
                             s,
+                            refs.skip_grain,
                         )?));
                     }
                     // §7.4 / §7.21: a shown KEY frame re-loads the
@@ -3541,6 +3775,7 @@ mod pipeline_tests {
         gate.state.lock().unwrap().next_ticket
     }
 
+    #[cfg(feature = "encoder")]
     #[test]
     fn max_lookahead_bounds_high_resolution_streams() {
         let mut serial = SpecDecodeSession::new();

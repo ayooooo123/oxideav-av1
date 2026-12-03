@@ -51,6 +51,81 @@ pub(super) fn convolve_row(k: &[i32; 8], src: &[u16], out: &mut [i32], shift: u3
     true
 }
 
+/// Same as [`convolve_row`] for 8-bit `u8` reference planes (the §7.20
+/// byte-per-sample reference store).
+#[inline]
+pub(super) fn convolve_row_u8(k: &[i32; 8], src: &[u8], out: &mut [i32], shift: u32) -> bool {
+    let w = out.len();
+    if !available() || w == 0 || !w.is_multiple_of(8) || !(1..32).contains(&shift) {
+        return false;
+    }
+    let mut taps: [Tap; 8] = [(0, false); 8];
+    for (tap, &c) in taps.iter_mut().zip(k) {
+        let Ok(magnitude) = u16::try_from(c.unsigned_abs()) else {
+            return false;
+        };
+        *tap = (magnitude, c < 0);
+    }
+    assert!(src.len() >= w + 7);
+    // SAFETY: NEON was detected above, `out` is a whole number of
+    // eight-sample groups and `src` holds the `w + 7` samples their taps read.
+    unsafe { convolve_row_u8_neon(&taps, src, out, shift) };
+    true
+}
+
+/// # Safety
+///
+/// `out.len()` must be a multiple of eight and `src.len() >= out.len() + 7`
+/// ([`convolve_row_u8`] checks both).
+#[target_feature(enable = "neon")]
+unsafe fn convolve_row_u8_neon(taps: &[Tap; 8], src: &[u8], out: &mut [i32], shift: u32) {
+    let w = out.len();
+    let (src, dst) = (src.as_ptr(), out.as_mut_ptr());
+    let bias = vdupq_n_u32(1 << (shift - 1));
+    let shifts = vdupq_n_s32(-(shift as i32));
+    let finish = |acc: uint32x4_t| vshlq_s32(vreinterpretq_s32_u32(acc), shifts);
+    let mut x = 0;
+    while x + 16 <= w {
+        let mut acc = [bias; 4];
+        for (t, &tap) in taps.iter().enumerate() {
+            if tap.0 == 0 {
+                continue;
+            }
+            // SAFETY: the sixteen bytes at `x + t` end at most at
+            // `x + 7 + 16 <= w + 7 <= src.len()`.
+            let v = unsafe { vld1q_u8(src.add(x + t)) };
+            let a = vmovl_u8(vget_low_u8(v));
+            let b = vmovl_high_u8(v);
+            acc[0] = accumulate::<false>(acc[0], a, tap);
+            acc[1] = accumulate::<true>(acc[1], a, tap);
+            acc[2] = accumulate::<false>(acc[2], b, tap);
+            acc[3] = accumulate::<true>(acc[3], b, tap);
+        }
+        for (i, lanes) in acc.into_iter().enumerate() {
+            // SAFETY: `x + 16 <= w` outputs are writable.
+            unsafe { vst1q_s32(dst.add(x + 4 * i), finish(lanes)) };
+        }
+        x += 16;
+    }
+    if x + 8 <= w {
+        let mut acc = [bias; 2];
+        for (t, &tap) in taps.iter().enumerate() {
+            if tap.0 == 0 {
+                continue;
+            }
+            // SAFETY: the eight bytes at `x + t` end at most at
+            // `x + 7 + 8 <= w + 7 <= src.len()`.
+            let a = vmovl_u8(unsafe { vld1_u8(src.add(x + t)) });
+            acc[0] = accumulate::<false>(acc[0], a, tap);
+            acc[1] = accumulate::<true>(acc[1], a, tap);
+        }
+        for (i, lanes) in acc.into_iter().enumerate() {
+            // SAFETY: `x + 8 <= w` outputs are writable.
+            unsafe { vst1q_s32(dst.add(x + 4 * i), finish(lanes)) };
+        }
+    }
+}
+
 /// `acc + tap * samples` in the low (`HIGH == false`) or high four lanes
 /// of `samples`, modulo 2^32.
 #[inline]

@@ -840,6 +840,7 @@ impl PyramidSession {
                         superres_source: None,
                         ref_dims: Vec::new(),
                         coded_size: None,
+                        limits: crate::encoder::inter_frame::InterLimits::exhaustive(),
                     };
                     let q = self.role_q(&role);
                     let (obus, rc, saved, carry, aux) = encode_inter_frame_generic(
@@ -1624,12 +1625,14 @@ mod tests {
     use super::*;
     use crate::encoder::yuv_frame::ChromaFormat;
 
+    #[cfg(feature = "decoder")]
     /// 8-bit view of a `u16` recon plane for byte-comparisons against
     /// the spec driver's 8-bit output surface.
     fn plane8(p: &[u16]) -> Vec<u8> {
         p.iter().map(|&s| s as u8).collect()
     }
 
+    #[cfg(feature = "decoder")]
     /// Deterministic textured frame with translation `(sy, sx)` — the
     /// shared GOP-test generator.
     fn moving_gradient(w: u32, h: u32, shift_y: usize, shift_x: usize, seed: u32) -> YuvFrame {
@@ -1653,6 +1656,7 @@ mod tests {
         f
     }
 
+    #[cfg(feature = "decoder")]
     fn assert_pyramid_round_trip(frames: &[YuvFrame], q: u8) -> EncodedGopYuv {
         let (w, h) = (frames[0].width, frames[0].height);
         let enc = encode_pyramid_gop_yuv_with_q(frames, q)
@@ -1696,6 +1700,7 @@ mod tests {
         enc
     }
 
+    #[cfg(feature = "decoder")]
     /// One full L=4 mini-GOP (5 frames): ALT + MID + two shown Bs +
     /// two show_existing units, lossy.
     #[test]
@@ -1709,6 +1714,7 @@ mod tests {
         assert_eq!(enc.temporal_units.len(), 5);
     }
 
+    #[cfg(feature = "decoder")]
     /// Lossless single-level pyramid (L=2 tail): 3 frames = KEY +
     /// ALT + B + SEF.
     #[test]
@@ -1722,6 +1728,7 @@ mod tests {
         assert_eq!(enc.temporal_units.len(), 3);
     }
 
+    #[cfg(feature = "decoder")]
     /// r424: one full three-level mini-GOP (9 frames = KEY + L=8):
     /// ALT + MID1 + two MID2s + four shown B leaves, distinct
     /// BWDREF / ALTREF2 / ALTREF backward roles on the deepest
@@ -1781,6 +1788,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "decoder")]
     /// r424: adaptive driver on scene-cut content — the cut is
     /// detected, no mini-GOP spans it, and the stream round-trips.
     #[test]

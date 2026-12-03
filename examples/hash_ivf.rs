@@ -1,5 +1,5 @@
 //! Feed complete decoded plane bytes to the Node hashing host, before any display conversion.
-use oxideav_av1::encoder::ivf::IvfReader;
+use oxideav_av1::ivf::IvfReader;
 use oxideav_av1::registry::{CODEC_ID_STR, make_decoder};
 use oxideav_core::{CodecId, CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
 

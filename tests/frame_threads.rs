@@ -1,6 +1,10 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "decoder",
+    feature = "registry"
+))]
 
-use oxideav_av1::encoder::ivf::IvfReader;
+use oxideav_av1::ivf::IvfReader;
 use oxideav_av1::registry::{CODEC_ID_STR, make_decoder};
 use oxideav_core::{
     CodecId, CodecParameters, Decoder, Error, ExecutionContext, Frame, Packet, PixelFormat,

@@ -9,6 +9,8 @@
 //! `decoded_format/*.ivf` are two-frame libaom encodes of FFmpeg
 //! `testsrc`, decoded one after the other by one decoder.
 
+#![cfg(all(feature = "decoder", feature = "registry"))]
+
 use oxideav_core::{
     CodecParameters, Decoder, Error, Frame, Packet, PixelFormat, TimeBase, VideoFrame,
 };
