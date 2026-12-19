@@ -65,10 +65,14 @@ mod simd;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[path = "cdef/wasm.rs"]
 mod simd;
+#[cfg(target_arch = "x86_64")]
+#[path = "cdef/x86.rs"]
+mod simd;
 #[cfg(all(
     test,
     any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 ))]
@@ -691,6 +695,7 @@ pub(crate) fn cdef_direction_src<S: Sample>(
     // The sums are the spec's sums in a different order.
     #[cfg(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     let lanes = if inside {
@@ -701,6 +706,7 @@ pub(crate) fn cdef_direction_src<S: Sample>(
     };
     #[cfg(not(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let lanes: Option<[[i32; 15]; 8]> = None;
@@ -980,6 +986,7 @@ pub(crate) fn cdef_filter_block_src<S: Sample>(
         let drow0 = (y0 as usize - dst_row0) * dst_cols;
         #[cfg(any(
             target_arch = "aarch64",
+            target_arch = "x86_64",
             all(target_arch = "wasm32", target_feature = "simd128")
         ))]
         {
