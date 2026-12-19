@@ -1,4 +1,4 @@
-//! The explicit-lane transform (`transform/neon.rs`) against the scalar
+//! The explicit-lane transform (`transform/neon.rs`, `transform/x86.rs`) against the scalar
 //! §7.13.2 kernels and the §7.13.3 passes built from them.
 use super::simd::{Kernel, inverse_2d, transform_1d};
 use super::tests::inverse_transform_2d_scalar;

@@ -1,5 +1,6 @@
-//! The explicit-lane CDEF kernels (`cdef/neon.rs`, `cdef/wasm.rs`) against
-//! the §7.15.2 / §7.15.3 sample processes written out literally.
+//! The explicit-lane CDEF kernels (`cdef/neon.rs`, `cdef/wasm.rs`,
+//! `cdef/x86.rs`) against the §7.15.2 / §7.15.3 sample processes written
+//! out literally.
 use super::simd::{filter, partial};
 use crate::cdef::{CDEF_DIRECTIONS, CDEF_PRI_TAPS, CDEF_SEC_TAPS, constrain_adj};
 use crate::loop_filter::Sample;

@@ -604,6 +604,7 @@ pub fn self_guided_filter<P: Sample>(
 /// [`self_guided_filter`] from an [`LrSource`] into one plane buffer
 /// that may be a row window of the plane (`out_row0` = the plane row
 /// at `lr.samples[ 0 ]`).
+#[inline(always)]
 pub(crate) fn self_guided_filter_src<S: LrSource, P: Sample>(
     ctx: &LoopRestorationFrameContext<'_>,
     src: &S,
@@ -734,6 +735,7 @@ const SGR_A2_BY_Z: [u16; 255] = {
 };
 
 /// [`box_filter`] from an [`LrSource`].
+#[inline(always)]
 pub(crate) fn box_filter_src<S: LrSource>(
     src_view: &S,
     geom: &LrBlockGeometry,
@@ -955,6 +957,7 @@ pub fn wiener_filter<P: Sample>(
 /// [`wiener_filter`] from an [`LrSource`] into one plane buffer that
 /// may be a row window of the plane (`out_row0` = the plane row at
 /// `lr.samples[ 0 ]`).
+#[inline(always)]
 pub(crate) fn wiener_filter_src<S: LrSource, P: Sample>(
     ctx: &LoopRestorationFrameContext<'_>,
     src: &S,
@@ -1359,7 +1362,61 @@ pub(crate) fn plane_stripes(ctx: &LoopRestorationFrameContext<'_>, plane: u8) ->
 /// `out_row0` its first plane row); the stripe is copied into
 /// `stripe_copy` first and every unit reads the copy plus the
 /// captured pre-CDEF `boundary` rows.
+///
+/// On x86-64 with AVX2 the same code runs compiled for AVX2: the Wiener
+/// and box-filter passes are 32-bit multiply-adds across a row, which the
+/// x86-64 baseline (SSE2) has no packed instruction for.
 pub(crate) fn restore_stripe_in_place<P: Sample>(
+    ctx: &LoopRestorationFrameContext<'_>,
+    plane: u8,
+    stripe: &PlaneStripe,
+    boundary: &StripeBoundaryRows<P>,
+    out: &mut PlaneBuffer<'_, P>,
+    out_row0: usize,
+    stripe_copy: &mut Vec<P>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected above.
+        unsafe {
+            restore_stripe_avx2(
+                ctx,
+                plane,
+                stripe,
+                boundary,
+                out,
+                out_row0,
+                stripe_copy,
+            )
+        };
+        return;
+    }
+    restore_stripe(ctx, plane, stripe, boundary, out, out_row0, stripe_copy);
+}
+
+#[cfg(all(feature = "decoder", target_arch = "x86_64"))]
+/// [`restore_stripe`] compiled for AVX2.
+///
+/// # Safety
+///
+/// Needs AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn restore_stripe_avx2<P: Sample>(
+    ctx: &LoopRestorationFrameContext<'_>,
+    plane: u8,
+    stripe: &PlaneStripe,
+    boundary: &StripeBoundaryRows<P>,
+    out: &mut PlaneBuffer<'_, P>,
+    out_row0: usize,
+    stripe_copy: &mut Vec<P>,
+) {
+    restore_stripe(ctx, plane, stripe, boundary, out, out_row0, stripe_copy);
+}
+
+#[cfg(feature = "decoder")]
+/// The body of [`restore_stripe_in_place`].
+#[inline(always)]
+fn restore_stripe<P: Sample>(
     ctx: &LoopRestorationFrameContext<'_>,
     plane: u8,
     stripe: &PlaneStripe,
