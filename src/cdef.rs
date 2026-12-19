@@ -983,13 +983,22 @@ pub(crate) fn cdef_filter_block_src<S: Sample>(
             all(target_arch = "wasm32", target_feature = "simd128")
         ))]
         {
-            // `taps` holds, per `(k, sign)`, the primary tap then the two
-            // secondary ones.
-            let pri: [(isize, i32); 4] =
-                core::array::from_fn(|i| (taps[3 * i].offset, taps[3 * i].weight));
+            // Every primary and secondary tap, listed whatever the
+            // strengths (`taps` above holds only the nonzero-strength
+            // ones, so its slots move with them); the kernels skip the
+            // taps of a zero strength.
+            let offset = |d: usize, k: usize, sign: i32| {
+                let [dy, dx] = CDEF_DIRECTIONS[d][k];
+                (sign * dy) as isize * src_cols as isize + (sign * dx) as isize
+            };
+            let pri: [(isize, i32); 4] = core::array::from_fn(|i| {
+                let (k, sign) = (i / 2, if i % 2 == 0 { -1 } else { 1 });
+                (offset(dir_p, k, sign), pri_taps[k])
+            });
             let sec: [(isize, i32); 8] = core::array::from_fn(|i| {
-                let tap = &taps[3 * (i / 2) + 1 + i % 2];
-                (tap.offset, tap.weight)
+                let (k, sign) = (i / 4, if i / 2 % 2 == 0 { -1 } else { 1 });
+                let d2 = if i % 2 == 0 { dir_s0 } else { dir_s1 };
+                (offset(d2, k, sign), sec_taps[k])
             });
             let base = geom.0 * src_cols + geom.1;
             let target = &mut dst.samples[drow0 + geom.1..];
