@@ -16314,6 +16314,18 @@ pub struct PartitionWalker {
     tx_dequant_scratch: Vec<i64>,
     #[cfg(feature = "decoder")]
     tx_residual_scratch: Vec<i64>,
+    /// Reused per-leaf buffers: the §7.11.5 CfL subsampled-luma `L[][]`,
+    /// the intra-block-copy read window (`u16`) and prediction (`i32`),
+    /// the palette TU prediction (`u16`), and the §7.10.4 warp sample
+    /// list.
+    #[cfg(feature = "decoder")]
+    cfl_luma_scratch: Vec<i64>,
+    #[cfg(feature = "decoder")]
+    leaf_u16_scratch: Vec<u16>,
+    #[cfg(feature = "decoder")]
+    leaf_i32_scratch: Vec<i32>,
+    #[cfg(feature = "decoder")]
+    warp_cands_scratch: Vec<crate::inter_pred::WarpSampleCand>,
     /// Whether `residual()` readouts carry each transform block's
     /// residual (the API's default); the frame decoder turns it off.
     #[cfg(feature = "decoder")]
@@ -17448,6 +17460,14 @@ impl PartitionWalker {
             #[cfg(feature = "decoder")]
             tx_residual_scratch: Vec::new(),
             #[cfg(feature = "decoder")]
+            cfl_luma_scratch: Vec::new(),
+            #[cfg(feature = "decoder")]
+            leaf_u16_scratch: Vec::new(),
+            #[cfg(feature = "decoder")]
+            leaf_i32_scratch: Vec::new(),
+            #[cfg(feature = "decoder")]
+            warp_cands_scratch: Vec::new(),
+            #[cfg(feature = "decoder")]
             keep_residual_readouts: true,
             walk_avail_u,
             walk_avail_l,
@@ -17578,6 +17598,10 @@ impl PartitionWalker {
             tx_quant_scratch: Vec::new(),
             tx_dequant_scratch: Vec::new(),
             tx_residual_scratch: Vec::new(),
+            cfl_luma_scratch: Vec::new(),
+            leaf_u16_scratch: Vec::new(),
+            leaf_i32_scratch: Vec::new(),
+            warp_cands_scratch: Vec::new(),
             keep_residual_readouts: false,
             walk_avail_u: Vec::new(),
             walk_avail_l: Vec::new(),
@@ -18826,7 +18850,11 @@ impl PartitionWalker {
             overhang.map_or(0, |oh| oh.get(yy, xx)) as i64
         };
 
-        let mut l = vec![0i64; w * h];
+        // Reused walker buffer (one CfL TU at a time); every entry is
+        // written below before it is read.
+        let mut l = std::mem::take(&mut self.cfl_luma_scratch);
+        l.clear();
+        l.resize(w * h, 0);
         let mut luma_avg: i64 = 0;
         for i in 0..h as u32 {
             let mut luma_y = (start_y + i) << sub_y;
@@ -18860,27 +18888,27 @@ impl PartitionWalker {
         // Round2Signed(alpha * (L - lumaAvg), 6))`. `Clip1` is `Clip3(0,
         // (1 << BitDepth) - 1, x)`.
         let max_val: i64 = (1i64 << bit_depth) - 1;
-        let Some(buf) = self.curr_frame[plane as usize].as_mut() else {
-            return;
-        };
-        let cols_buf = buf.cols;
-        for i in 0..h as u32 {
-            let dst_y = start_y + i;
-            if dst_y >= buf.rows {
-                break;
-            }
-            for j in 0..w as u32 {
-                let dst_x = start_x + j;
-                if dst_x >= cols_buf {
+        if let Some(buf) = self.curr_frame[plane as usize].as_mut() {
+            let cols_buf = buf.cols;
+            for i in 0..h as u32 {
+                let dst_y = start_y + i;
+                if dst_y >= buf.rows {
                     break;
                 }
-                let idx = (dst_y as usize) * (cols_buf as usize) + (dst_x as usize);
-                let dc = buf.samples[idx] as i64;
-                let l_ij = l[(i as usize) * w + (j as usize)];
-                let scaled = round2_signed((alpha as i64) * (l_ij - luma_avg), 6);
-                buf.samples[idx] = (dc + scaled).clamp(0, max_val) as u16;
+                for j in 0..w as u32 {
+                    let dst_x = start_x + j;
+                    if dst_x >= cols_buf {
+                        break;
+                    }
+                    let idx = (dst_y as usize) * (cols_buf as usize) + (dst_x as usize);
+                    let dc = buf.samples[idx] as i64;
+                    let l_ij = l[(i as usize) * w + (j as usize)];
+                    let scaled = round2_signed((alpha as i64) * (l_ij - luma_avg), 6);
+                    buf.samples[idx] = (dc + scaled).clamp(0, max_val) as u16;
+                }
             }
         }
+        self.cfl_luma_scratch = l;
     }
 
     #[cfg(feature = "decoder")]
@@ -20186,7 +20214,9 @@ impl PartitionWalker {
         }
         let w = TX_WIDTH[tx_sz];
         let h = TX_HEIGHT[tx_sz];
-        let mut pred = vec![0u16; w * h];
+        let mut pred = std::mem::take(&mut self.leaf_u16_scratch);
+        pred.clear();
+        pred.resize(w * h, 0);
         {
             let map = if plane == 0 {
                 self.current_color_map_y.as_ref()
@@ -20221,6 +20251,7 @@ impl PartitionWalker {
                 cp.samples[dst + j] = pred[src + j] as u16;
             }
         }
+        self.leaf_u16_scratch = pred;
         Ok(())
     }
 
@@ -20567,17 +20598,25 @@ impl PartitionWalker {
         let mi_rows = self.mi_rows;
         let mi_cols = self.mi_cols;
         let cells = (mi_rows as usize) * (mi_cols as usize);
-        if pixels.plane_refs.is_empty() {
+        // At most one entry per `CurrFrame` plane: the per-plane state
+        // below lives in fixed `[_; 3]` arrays (a fourth entry would
+        // repeat a plane, which the `CurrFrame` slot hand-out rejects).
+        let num_refs = pixels.plane_refs.len();
+        if num_refs == 0 || num_refs > 3 {
             return Err(crate::Error::PartitionWalkOutOfRange);
         }
 
         // Per visited plane: its `CurrFrame` index and row stride.
+        #[derive(Clone, Copy)]
         struct LeafRect {
             plane: usize,
             stride: usize,
         }
-        let mut rects: Vec<LeafRect> = Vec::with_capacity(pixels.plane_refs.len());
-        for spec in pixels.plane_refs {
+        let mut rects = [LeafRect {
+            plane: 0,
+            stride: 0,
+        }; 3];
+        for (rect, spec) in rects.iter_mut().zip(pixels.plane_refs) {
             let p = spec.plane as usize;
             if p >= 3 {
                 return Err(crate::Error::PartitionWalkOutOfRange);
@@ -20592,10 +20631,10 @@ impl PartitionWalker {
             self.ensure_curr_frame_plane(p, rows as u32, cols as u32);
             get_plane_residual_size(mi_size, spec.plane, sub_x, sub_y)
                 .ok_or(crate::Error::PartitionWalkOutOfRange)?;
-            rects.push(LeafRect {
+            *rect = LeafRect {
                 plane: p,
                 stride: cols,
-            });
+            };
         }
 
         // §5.9.24 global-motion tables in the [`crate::GridWarpContext`]
@@ -20617,9 +20656,8 @@ impl PartitionWalker {
         // r481 — frame-parallel decode: wait for the rows of every
         // still-decoding reference this leaf reads, then predict from
         // the published prefixes.
-        let ref_rows = self.ref_rows.clone();
-        let mut prefix_stores: Vec<[crate::RefFrameStoreEntry<'_>; 8]> = Vec::new();
-        if let Some(sources) = ref_rows.as_deref() {
+        let mut prefix_stores: [Option<[crate::RefFrameStoreEntry<'_>; 8]>; 3] = [None; 3];
+        if let Some(sources) = self.ref_rows.as_deref() {
             let needs =
                 self.leaf_ref_rows_needed(mi_row, mi_col, mi_size, ctx, &pixels.ref_frame_idx);
             for (planes, &need) in sources.slots.iter().zip(needs.iter()) {
@@ -20627,7 +20665,7 @@ impl PartitionWalker {
                     planes.wait_rows(need)?;
                 }
             }
-            for spec in pixels.plane_refs {
+            for (stores, spec) in prefix_stores.iter_mut().zip(pixels.plane_refs) {
                 if spec.frame_store.len() < 8 {
                     return Err(crate::Error::PartitionWalkOutOfRange);
                 }
@@ -20638,7 +20676,7 @@ impl PartitionWalker {
                         entry.plane = planes.readable(spec.plane as usize);
                     }
                 }
-                prefix_stores.push(entries);
+                *stores = Some(entries);
             }
         }
 
@@ -20702,17 +20740,32 @@ impl PartitionWalker {
                 s1.as_mut().map(|cp| &mut cp.samples),
                 s2.as_mut().map(|cp| &mut cp.samples),
             ];
-            let mut planes: Vec<crate::PlaneReconContext<'_>> =
-                Vec::with_capacity(pixels.plane_refs.len());
-            for (i, (spec, rect)) in pixels.plane_refs.iter().zip(rects.iter()).enumerate() {
+            // Fixed per-leaf array; entries `num_refs..` stay unused
+            // placeholders and are not handed to the walk.
+            let mut planes: [crate::PlaneReconContext<'_>; 3] =
+                core::array::from_fn(|_| crate::PlaneReconContext {
+                    plane: 0,
+                    subsampling_x: 0,
+                    subsampling_y: 0,
+                    frame_store: &[],
+                    frame_width: 0,
+                    frame_height: 0,
+                    curr: &mut [],
+                    curr_stride: 0,
+                });
+            for ((dst, spec), (rect, stores)) in planes
+                .iter_mut()
+                .zip(pixels.plane_refs)
+                .zip(rects.iter().zip(prefix_stores.iter()))
+            {
                 let buf = slots[rect.plane]
                     .take()
                     .ok_or(crate::Error::PartitionWalkOutOfRange)?;
-                planes.push(crate::PlaneReconContext {
+                *dst = crate::PlaneReconContext {
                     plane: spec.plane,
                     subsampling_x: spec.subsampling_x,
                     subsampling_y: spec.subsampling_y,
-                    frame_store: match prefix_stores.get(i) {
+                    frame_store: match stores {
                         Some(entries) => &entries[..],
                         None => spec.frame_store,
                     },
@@ -20720,12 +20773,12 @@ impl PartitionWalker {
                     frame_height: spec.frame_height,
                     curr: buf.as_mut_slice(),
                     curr_stride: rect.stride,
-                });
+                };
             }
             crate::inter_pred::reconstruct_inter_leaf_at(
                 &grid,
                 &pixels.ref_frame_idx,
-                &mut planes,
+                &mut planes[..num_refs],
                 mi_row as usize,
                 mi_col as usize,
                 self.lr_origin.0 as usize,
@@ -20874,7 +20927,10 @@ impl PartitionWalker {
                 return Err(crate::Error::PartitionWalkOutOfRange);
             };
             let stride = cp.cols as usize;
-            let mut win: Vec<u16> = Vec::new();
+            // Reused walker buffers (one plane at a time); `win` is
+            // refilled from empty, `pred` re-zeroed to `w * h`.
+            let mut win = std::mem::take(&mut self.leaf_u16_scratch);
+            win.clear();
             if win.try_reserve_exact(win_w * win_h).is_err() {
                 return Err(crate::Error::PartitionWalkOutOfRange);
             }
@@ -20886,7 +20942,9 @@ impl PartitionWalker {
                     win.push(cp.samples[row + xx as usize]);
                 }
             }
-            let mut pred = vec![0i32; w * h];
+            let mut pred = std::mem::take(&mut self.leaf_i32_scratch);
+            pred.clear();
+            pred.resize(w * h, 0);
             crate::inter_pred::block_inter_prediction(
                 plane,
                 subsampling_x,
@@ -20933,6 +20991,8 @@ impl PartitionWalker {
                     cp.samples[out_row + tx as usize] = pred[i * w + j].clamp(0, clip_max) as u16;
                 }
             }
+            self.leaf_u16_scratch = win;
+            self.leaf_i32_scratch = pred;
         }
         Ok(())
     }
@@ -33711,7 +33771,9 @@ impl PartitionWalker {
             avail_u_chroma,
             enable_intra_edge_filter: self.enable_intra_edge_filter,
         };
-        let _residual = self.residual(
+        // The per-TU enumeration is not consumed here: walk without
+        // collecting it.
+        self.residual_walk(
             decoder,
             cdfs,
             mi_row_b,
@@ -33726,6 +33788,7 @@ impl PartitionWalker {
             tx_size as usize,
             use_128x128_superblock,
             &neutral_ctx,
+            None,
         )?;
         // §5.11.5 line `is_compound = RefFrame[ 1 ] > INTRA_FRAME` —
         // already derived above. The §5.11.5 walker concludes the
@@ -34062,7 +34125,8 @@ impl PartitionWalker {
             // current leaf's own cells), so re-running it here is
             // bit-identical to the §5.11.27 read site.
             if !self.parse_only && inter_block.motion_mode == MOTION_MODE_WARPED_CAUSAL {
-                let mut cands: Vec<crate::inter_pred::WarpSampleCand> = Vec::new();
+                // Reused walker buffer; `find_warp_samples_list` clears it.
+                let mut cands = std::mem::take(&mut self.warp_cands_scratch);
                 self.find_warp_samples_list(
                     mi_row,
                     mi_col,
@@ -34095,6 +34159,7 @@ impl PartitionWalker {
                 self.local_warp_params[origin * 6..origin * 6 + 6]
                     .copy_from_slice(&lw.local_warp_params);
                 self.local_warp_valid[origin] = u8::from(lw.local_valid);
+                self.warp_cands_scratch = cands;
             }
             // §5.11.33 `IsInterIntra` arm: the spec runs
             // `predict_intra` (the translated `interintra_mode`) into
@@ -34230,7 +34295,7 @@ impl PartitionWalker {
             avail_u_chroma: false,
             enable_intra_edge_filter: self.enable_intra_edge_filter,
         };
-        let _residual = self.residual(
+        self.residual_walk(
             decoder,
             cdfs,
             mi_row,
@@ -34245,6 +34310,7 @@ impl PartitionWalker {
             tx_size as usize,
             use_128x128_superblock,
             &neutral_ctx,
+            None,
         )?;
 
         Ok(DecodedBlock {
@@ -34479,7 +34545,7 @@ impl PartitionWalker {
             avail_u_chroma,
             enable_intra_edge_filter: self.enable_intra_edge_filter,
         };
-        let _residual = self.residual(
+        self.residual_walk(
             decoder,
             cdfs,
             mi_row,
@@ -34494,6 +34560,7 @@ impl PartitionWalker {
             tx_size as usize,
             use_128x128_superblock,
             &res_ctx,
+            None,
         )?;
 
         Ok(DecodedBlock {
@@ -35163,6 +35230,55 @@ impl PartitionWalker {
         use_128x128_superblock: bool,
         ctx: &ResidualContext,
     ) -> Result<ResidualReadout, crate::Error> {
+        let mut readout = ResidualReadout {
+            skip,
+            ..ResidualReadout::default()
+        };
+        self.residual_walk(
+            decoder,
+            cdfs,
+            mi_row,
+            mi_col,
+            mi_size,
+            has_chroma,
+            subsampling_x,
+            subsampling_y,
+            is_inter,
+            lossless,
+            skip,
+            tx_size,
+            use_128x128_superblock,
+            ctx,
+            Some(&mut readout),
+        )?;
+        Ok(readout)
+    }
+
+    #[cfg(feature = "decoder")]
+    /// The §5.11.34 `residual()` walk behind [`Self::residual`]. With
+    /// `readout == None` (the in-walk block decoders, which discard the
+    /// enumeration) nothing is collected, so a block's residual pass
+    /// allocates nothing; the symbol reads, context stamps and sample
+    /// writes are the same either way.
+    #[allow(clippy::too_many_arguments)]
+    fn residual_walk(
+        &mut self,
+        decoder: &mut crate::symbol_decoder::SymbolDecoder<'_>,
+        cdfs: &mut TileCdfContext,
+        mi_row: u32,
+        mi_col: u32,
+        mi_size: usize,
+        has_chroma: bool,
+        subsampling_x: u8,
+        subsampling_y: u8,
+        is_inter: bool,
+        lossless: bool,
+        skip: bool,
+        tx_size: usize,
+        use_128x128_superblock: bool,
+        ctx: &ResidualContext,
+        mut readout: Option<&mut ResidualReadout>,
+    ) -> Result<(), crate::Error> {
         // ---------- caller-bug guards ----------
         if mi_size >= BLOCK_SIZES {
             return Err(crate::Error::PartitionWalkOutOfRange);
@@ -35192,16 +35308,12 @@ impl PartitionWalker {
         // §5.11.34 line 22-ish: `1 + HasChroma * 2`.
         let num_planes = 1u8 + if has_chroma { 2 } else { 0 };
 
-        let mut readout = ResidualReadout {
-            width_chunks: width_chunks as u8,
-            height_chunks: height_chunks as u8,
-            mi_size_chunk: mi_size_chunk as u8,
-            num_planes_visited: num_planes,
-            tasks: Vec::new(),
-            coeffs: Vec::new(),
-            residuals: Vec::new(),
-            skip,
-        };
+        if let Some(r) = readout.as_deref_mut() {
+            r.width_chunks = width_chunks as u8;
+            r.height_chunks = height_chunks as u8;
+            r.mi_size_chunk = mi_size_chunk as u8;
+            r.num_planes_visited = num_planes;
+        }
 
         // §5.11.34 outer chunk loop. For `MiSize < BLOCK_128X128` the
         // body executes once with `chunkY = chunkX = 0`. For
@@ -35281,7 +35393,7 @@ impl PartitionWalker {
                             mi_size,
                             use_128x128_superblock,
                             ctx,
-                            &mut readout,
+                            readout.as_deref_mut(),
                         )?;
                     } else {
                         // §5.11.34 line 26-27: `baseXBlock` /
@@ -35318,7 +35430,7 @@ impl PartitionWalker {
                                     mi_size,
                                     use_128x128_superblock,
                                     ctx,
-                                    &mut readout,
+                                    readout.as_deref_mut(),
                                 )?;
                                 if step_x == 0 {
                                     break;
@@ -35335,7 +35447,7 @@ impl PartitionWalker {
             }
         }
 
-        Ok(readout)
+        Ok(())
     }
 
     #[cfg(feature = "decoder")]
@@ -35377,7 +35489,7 @@ impl PartitionWalker {
         mi_size: usize,
         use_128x128_superblock: bool,
         ctx: &ResidualContext,
-        readout: &mut ResidualReadout,
+        mut readout: Option<&mut ResidualReadout>,
     ) -> Result<(), crate::Error> {
         // §5.11.36 lines 1-3: `maxX = MiCols * MI_SIZE` / `maxY = MiRows
         // * MI_SIZE` early-return.
@@ -35430,7 +35542,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             );
         }
         // §5.11.36 lines 12-25: per-direction split.
@@ -35452,7 +35564,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
             self.residual_transform_tree(
                 decoder,
@@ -35471,7 +35583,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
         } else if w < h {
             self.residual_transform_tree(
@@ -35491,7 +35603,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
             self.residual_transform_tree(
                 decoder,
@@ -35510,7 +35622,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
         } else {
             self.residual_transform_tree(
@@ -35530,7 +35642,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
             self.residual_transform_tree(
                 decoder,
@@ -35549,7 +35661,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
             self.residual_transform_tree(
                 decoder,
@@ -35568,7 +35680,7 @@ impl PartitionWalker {
                 mi_size,
                 use_128x128_superblock,
                 ctx,
-                readout,
+                readout.as_deref_mut(),
             )?;
             self.residual_transform_tree(
                 decoder,
@@ -35618,7 +35730,8 @@ impl PartitionWalker {
     /// ```
     ///
     /// This dispatcher records every per-TU task in
-    /// [`ResidualReadout::tasks`], invokes [`Self::coefficients`] on
+    /// [`ResidualReadout::tasks`] (when `readout` is `Some`; the
+    /// in-walk decoders pass `None`), invokes [`Self::coefficients`] on
     /// the `!skip` path (with the splits noted in
     /// [`ResidualReadout`]'s docs feeding the deferred arguments),
     /// and — as of r182 — invokes
@@ -35653,7 +35766,7 @@ impl PartitionWalker {
         mi_size: usize,
         use_128x128_superblock: bool,
         ctx: &ResidualContext,
-        readout: &mut ResidualReadout,
+        mut readout: Option<&mut ResidualReadout>,
     ) -> Result<(), crate::Error> {
         // §5.11.35 lines 1-2: `startX = baseX + 4 * x`, `startY =
         // baseY + 4 * y`.
@@ -35839,16 +35952,18 @@ impl PartitionWalker {
         // identity (neither flip flag fires for DCT_DCT, so a
         // skip-path TU with no residual maps cleanly to a no-op step-3
         // merge anyway).
-        readout.tasks.push(ResidualTuTask {
-            plane,
-            start_x,
-            start_y,
-            tx_size: tx_sz as u8,
-            chunk_x,
-            chunk_y,
-            from_transform_tree,
-            plane_tx_type: DCT_DCT as u8,
-        });
+        if let Some(r) = readout.as_deref_mut() {
+            r.tasks.push(ResidualTuTask {
+                plane,
+                start_x,
+                start_y,
+                tx_size: tx_sz as u8,
+                chunk_x,
+                chunk_y,
+                from_transform_tree,
+                plane_tx_type: DCT_DCT as u8,
+            });
+        }
 
         // §5.11.35 line 32: `if ( !skip ) eob = coeffs( plane, startX,
         // startY, txSz )` — invoke the §5.11.39 reader for the
@@ -35906,13 +36021,15 @@ impl PartitionWalker {
                 // §5.11.39 tail — culLevel = 0 / dcCategory = 0 stamps
                 // fire on the gate-closed arm too.
                 self.stamp_txb_level_context(plane, tx_sz, x4, y4, 0, 0);
-                readout.coeffs.push(CoefficientsReadout {
-                    all_zero: true,
-                    eob: 0,
-                    cul_level: 0,
-                    dc_category: 0,
-                });
-                readout.residuals.push(None);
+                if let Some(r) = readout.as_deref_mut() {
+                    r.coeffs.push(CoefficientsReadout {
+                        all_zero: true,
+                        eob: 0,
+                        cul_level: 0,
+                        dc_category: 0,
+                    });
+                    r.residuals.push(None);
+                }
             } else {
                 // §5.11.47 `transform_type` S() — luma-only on the
                 // `all_zero == 0` arm. The chroma plane uses
@@ -35985,7 +36102,7 @@ impl PartitionWalker {
                 // for the `flipUD` / `flipLR` destination remap. The task
                 // was pushed above with the DCT_DCT placeholder; on this
                 // arm we replace it with the actual `PlaneTxType`.
-                if let Some(last) = readout.tasks.last_mut() {
+                if let Some(last) = readout.as_deref_mut().and_then(|r| r.tasks.last_mut()) {
                     last.plane_tx_type = plane_tx_type as u8;
                 }
 
@@ -36028,7 +36145,9 @@ impl PartitionWalker {
                     coeffs.cul_level,
                     coeffs.dc_category,
                 );
-                readout.coeffs.push(coeffs);
+                if let Some(r) = readout.as_deref_mut() {
+                    r.coeffs.push(coeffs);
+                }
                 // §5.11.35 line 34: `if ( eob > 0 ) reconstruct(...)` —
                 // §7.12.3 dequantization (step 1) + §7.13 inverse
                 // transform + §7.12.3 step-3 frame-buffer merge.
@@ -36072,12 +36191,12 @@ impl PartitionWalker {
                         sub_x,
                         sub_y,
                     );
-                    readout
-                        .residuals
-                        .push(self.keep_residual_readouts.then(|| residual.clone()));
+                    if let Some(r) = readout.as_deref_mut() {
+                        r.residuals.push(self.keep_residual_readouts.then(|| residual.clone()));
+                    }
                     self.tx_residual_scratch = residual;
-                } else {
-                    readout.residuals.push(None);
+                } else if let Some(r) = readout {
+                    r.residuals.push(None);
                 }
                 self.tx_quant_scratch = quant;
             }
