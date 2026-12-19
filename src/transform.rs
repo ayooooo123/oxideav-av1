@@ -861,7 +861,8 @@ fn dct_column_pass<const L: usize, const N: usize>(
 /// for `i in 0..n0` where `n0 = 1 << n`. `3 <= n <= 4`.
 pub fn inverse_adst_input_permute(t: &mut [i64], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i64> = t[..n0].to_vec();
+    let mut copy = [0i64; 16];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for (i, slot) in t[..n0].iter_mut().enumerate() {
         let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
         *slot = copy[idx];
@@ -873,7 +874,8 @@ pub fn inverse_adst_input_permute(t: &mut [i64], n: u32) {
 /// reads `copyT[idx]`; odd `i` values negate the result.
 pub fn inverse_adst_output_permute(t: &mut [i64], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i64> = t[..n0].to_vec();
+    let mut copy = [0i64; 16];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for (i, slot) in t[..n0].iter_mut().enumerate() {
         let a = ((i >> 3) & 1) as u32;
         let b = (((i >> 2) & 1) ^ ((i >> 3) & 1)) as u32;
