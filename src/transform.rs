@@ -74,7 +74,10 @@ use crate::cdf::{
 #[cfg(target_arch = "aarch64")]
 #[path = "transform/neon.rs"]
 mod simd;
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[path = "transform/x86.rs"]
+mod simd;
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[path = "transform/simd_tests.rs"]
 mod simd_tests;
 
@@ -1141,7 +1144,7 @@ pub(crate) fn inverse_transform_2d_into(
             residual.resize(dequant.len(), dc);
             return;
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if simd::inverse_2d(dequant, tx_sz, tx_type, bit_depth, residual) {
             return;
         }

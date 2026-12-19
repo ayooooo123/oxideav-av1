@@ -1,6 +1,7 @@
-//! The explicit-lane prediction rows (`inter_pred/neon.rs`) against the
-//! §7.11.3.4 / §7.11.3.1 sample processes written out literally.
-use super::simd::{average, clip, convolve_row};
+//! The explicit-lane prediction rows (`inter_pred/neon.rs`,
+//! `inter_pred/x86.rs`) against the §7.11.3.4 / §7.11.3.1 sample processes
+//! written out literally.
+use super::simd::{average, clip, convolve_row, convolve_row_u8};
 
 fn next(state: &mut u32) -> u32 {
     *state ^= *state << 13;
@@ -13,16 +14,8 @@ fn next(state: &mut u32) -> u32 {
 fn convolve_rows_match_spec_every_filter_width_and_sample_range() {
     const UNTOUCHED: i32 = 0x1234_5678;
     let mut state = 0x5bd1_e995;
-    // Every `Subpel_Filters` row, then taps at the limits the kernel takes.
-    let mut kernels: Vec<[i32; 8]> = crate::inter_pred::SUBPEL_FILTERS
-        .iter()
-        .flat_map(|set| set.iter().copied())
-        .collect();
-    kernels.push([-65535, 65535, -65535, 65535, -65535, 65535, -65535, 65535]);
-    kernels.push([65535; 8]);
-    kernels.push([0; 8]);
-    for (index, k) in kernels.iter().enumerate() {
-        for w in [8usize, 16, 24, 32, 64, 128] {
+    for (index, k) in test_kernels().iter().enumerate() {
+        for &w in widths() {
             for (case, shift) in [(0, 3u32), (1, 5), (2, 3), (3, 5), (4, 1), (5, 31)] {
                 let src: Vec<u16> = (0..w + 7)
                     .map(|i| match case {
@@ -49,11 +42,107 @@ fn convolve_rows_match_spec_every_filter_width_and_sample_range() {
     }
 }
 
+/// The row widths the kernels take: whole eight-sample groups, and on
+/// x86-64 whole four-sample groups.
+fn widths() -> &'static [usize] {
+    if cfg!(target_arch = "x86_64") {
+        &[4, 8, 12, 16, 24, 32, 64, 128]
+    } else {
+        &[8, 16, 24, 32, 64, 128]
+    }
+}
+
+/// Every `Subpel_Filters` row, then taps at the limits the kernels take.
+fn test_kernels() -> Vec<[i32; 8]> {
+    let mut kernels: Vec<[i32; 8]> = crate::inter_pred::SUBPEL_FILTERS
+        .iter()
+        .flat_map(|set| set.iter().copied())
+        .collect();
+    kernels.push([-65535, 65535, -65535, 65535, -65535, 65535, -65535, 65535]);
+    kernels.push([65535; 8]);
+    kernels.push([0; 8]);
+    kernels
+}
+
+#[test]
+fn convolve_u8_rows_match_spec_every_filter_width_and_sample_range() {
+    const UNTOUCHED: i32 = 0x1234_5678;
+    let mut state = 0x7f4a_7c15;
+    for (index, k) in test_kernels().iter().enumerate() {
+        for &w in widths() {
+            for (case, shift) in [(0, 3u32), (1, 5), (2, 3), (3, 1), (4, 31)] {
+                let src: Vec<u8> = (0..w + 7)
+                    .map(|i| match case {
+                        0 => 0xff,
+                        1 => [0, 0xff][i & 1],
+                        _ => next(&mut state) as u8,
+                    })
+                    .collect();
+                let mut out = vec![UNTOUCHED; w + 1];
+                assert!(convolve_row_u8(k, &src, &mut out[..w], shift));
+                for c in 0..w {
+                    let sum = (0..8).fold(0i32, |sum, t| {
+                        sum.wrapping_add(k[t].wrapping_mul(i32::from(src[c + t])))
+                    });
+                    let expected = sum.wrapping_add(1 << (shift - 1)) >> shift;
+                    assert_eq!(out[c], expected, "kernel={index} w={w} case={case} c={c}");
+                }
+                assert_eq!(out[w], UNTOUCHED);
+            }
+        }
+    }
+}
+
+/// The vertical pass, x86-64 only (the other targets leave it to the
+/// portable loops).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn convolve_columns_match_spec_every_filter_width_and_range() {
+    use super::simd::convolve_column;
+    const UNTOUCHED: i32 = 0x1234_5678;
+    let mut state = 0x2f69_3a1d;
+    for (index, k) in test_kernels().iter().enumerate() {
+        for &w in widths() {
+            for (case, shift) in [(0, 7u32), (1, 11), (2, 7), (3, 1), (4, 31)] {
+                let rows: Vec<i32> = (0..8 * w)
+                    .map(|i| match case {
+                        // The intermediate range at 8 and at 12 bits.
+                        0 => (next(&mut state) % (1 << 15)) as i32 - (1 << 13),
+                        1 => (next(&mut state) % (1 << 17)) as i32 - (1 << 16),
+                        2 => [i32::MIN, i32::MAX, -1, 0, 1][i % 5],
+                        _ => next(&mut state) as i32,
+                    })
+                    .collect();
+                let mut out = vec![UNTOUCHED; w + 1];
+                assert!(convolve_column(k, &rows, &mut out[..w], shift));
+                for c in 0..w {
+                    let sum = (0..8).fold(0i32, |sum, t| {
+                        sum.wrapping_add(k[t].wrapping_mul(rows[t * w + c]))
+                    });
+                    let expected = sum.wrapping_add(1 << (shift - 1)) >> shift;
+                    assert_eq!(out[c], expected, "kernel={index} w={w} case={case} c={c}");
+                }
+                assert_eq!(out[w], UNTOUCHED);
+            }
+        }
+    }
+    let rows = [3i32; 8 * 10];
+    let mut out = [7i32; 10];
+    assert!(!convolve_column(&[0, 0, 0, 128, 0, 0, 0, 0], &rows, &mut out, 7));
+    assert!(!convolve_column(&[0, 0, 0, 128, 0, 0, 0, 0], &rows, &mut out[..8], 0));
+    assert_eq!(out, [7; 10]);
+}
+
 #[test]
 fn convolve_row_declines_what_it_does_not_handle() {
     let k = [0, 2, -10, 72, 72, -10, 2, 0];
     let src = [100u16; 71];
-    for w in [0usize, 2, 4, 12, 20] {
+    let declined: &[usize] = if cfg!(target_arch = "x86_64") {
+        &[0, 2, 6, 10]
+    } else {
+        &[0, 2, 4, 12, 20]
+    };
+    for &w in declined {
         let mut out = vec![7i32; w];
         assert!(!convolve_row(&k, &src, &mut out, 3));
         assert!(out.iter().all(|&v| v == 7), "w={w}");

@@ -804,13 +804,16 @@ pub fn block_inter_prediction<R: RefSample>(
     Ok(())
 }
 
-// The horizontal convolution rows and the two `Clip1` output forms in
-// explicit NEON lanes; the portable loops beside each call are the
-// reference and the fallback.
+// The horizontal convolution rows (and on x86-64 the vertical ones) and
+// the two `Clip1` output forms in explicit lanes; the portable loops
+// beside each call are the reference and the fallback.
 #[cfg(target_arch = "aarch64")]
 #[path = "inter_pred/neon.rs"]
 mod simd;
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[path = "inter_pred/x86.rs"]
+mod simd;
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[path = "inter_pred/simd_tests.rs"]
 mod simd_tests;
 
@@ -908,6 +911,10 @@ fn convolve_unscaled<R: RefSample>(
         for r in 0..h {
             let rows = &intermediate[r * w..(r + 8) * w];
             let out = &mut pred[r * w..(r + 1) * w];
+            #[cfg(target_arch = "x86_64")]
+            if simd::convolve_column(ky, rows, out, inter_round1) {
+                continue;
+            }
             match w {
                 2 => convolve_column_w::<2>(ky, rows, out, inter_round1),
                 4 => convolve_column_w::<4>(ky, rows, out, inter_round1),
@@ -942,7 +949,7 @@ fn convolve_row<T: RefSample>(
         }
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         if core::mem::size_of::<T>() == 1 {
             // SAFETY: `RefSample` is implemented only for `u8` and `u16`.
@@ -1187,7 +1194,7 @@ pub fn clip1_single_ref(bit_depth: u8, pred: &[i32], out: &mut [u16]) -> Result<
         return Err(crate::Error::PartitionWalkOutOfRange);
     }
     let max = (1i32 << bit_depth) - 1;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if simd::clip(max, pred, out) {
         return Ok(());
     }
@@ -1688,7 +1695,7 @@ fn predict_inter_compound_blend(
             //                    1 + InterPostRound))
             let max: i32 = (1i32 << bit_depth) - 1;
             let shift: u32 = 1 + inter_post_round;
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             if simd::average(max, shift, &pred0[..w * h], &pred1[..w * h], pred_out) {
                 return Ok(());
             }
