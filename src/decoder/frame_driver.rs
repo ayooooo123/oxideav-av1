@@ -59,6 +59,7 @@ use crate::uncompressed_header_tail::{
     ALTREF_FRAME, LAST_FRAME, MAX_SEGMENTS, SEG_LVL_ALT_Q, SEG_LVL_SKIP, SegmentationParams,
 };
 use crate::{PlaneRefSpec, RefFrameStoreEntry};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -2580,13 +2581,17 @@ fn decode_frame_spec_tiles(
         if pw < out_w || ph < out_h {
             return Err(Error::PartitionWalkOutOfRange);
         }
-        let src = &plane_bufs[plane];
-        let mut buf = vec![0u16; (out_w as usize) * (out_h as usize)];
-        for y in 0..out_h as usize {
-            let row = &src[y * pw as usize..y * pw as usize + out_w as usize];
-            buf[y * out_w as usize..(y + 1) * out_w as usize].copy_from_slice(row);
+        // Compact toward the front: a destination never overlaps a later
+        // source row. Bottom padding alone only needs a shorter length.
+        let buf = &mut plane_bufs[plane];
+        let width = out_w as usize;
+        if pw > out_w {
+            for y in 1..out_h as usize {
+                let start = y * pw as usize;
+                buf.copy_within(start..start + width, y * width);
+            }
         }
-        plane_bufs[plane] = buf;
+        buf.truncate(width * out_h as usize);
         plane_dims[plane] = (out_w, out_h);
     }
 
@@ -2616,12 +2621,10 @@ fn decode_frame_spec_tiles(
             le_bytes(buf.iter().map(|&v| v.min(max_val)), buf.len())
         }
     };
-    // The §7.20 store copy of one plane: into the writer's planes
-    // (frame-parallel decode, published at the end of the frame) or a
-    // fresh buffer.
-    // An 8-bit picture is stored a byte per sample.
+    // Progressive readers need the writer's published allocation. Otherwise
+    // the store can take ownership of the filtered planes after output.
     let mut stored = RefPlanesBuilder::new(cc.bit_depth == 8);
-    let mut store = |plane: usize, buf: &[u16]| {
+    let mut store = |plane: usize, buf: Cow<'_, [u16]>| {
         if !store_planes {
             return;
         }
@@ -2629,7 +2632,7 @@ fn decode_frame_spec_tiles(
             let (width, rows) = ref_plane_dims[plane];
             let width = width as usize;
             let rows = (rows as usize).min(buf.len().checked_div(width).unwrap_or(0));
-            w.write_rows(plane, 0, rows, buf, width);
+            w.write_rows(plane, 0, rows, &buf, width);
         } else {
             stored.push(buf);
         }
@@ -2644,7 +2647,7 @@ fn decode_frame_spec_tiles(
             // Grain needs every plane at once (chroma scaling reads
             // luma): store first, synthesise, then narrow.
             for (plane, b) in plane_bufs.iter().enumerate() {
-                store(plane, b);
+                store(plane, Cow::Borrowed(b));
             }
             stages.ref_store += t_ref.elapsed();
             if !fh.show_frame {
@@ -2676,9 +2679,7 @@ fn decode_frame_spec_tiles(
             }
         }
         _ => {
-            // r475 — no grain: move each `u16` plane straight into the
-            // §7.20 reference store (zero copy) and skip output narrowing
-            // on hidden (`!show_frame`) frames.
+            // Hidden frames need only the reference, never a display copy.
             let t_out = StageClock::now();
             let mut planes: Vec<Vec<u8>> = if fh.show_frame {
                 Vec::with_capacity(num_planes)
@@ -2686,10 +2687,10 @@ fn decode_frame_spec_tiles(
                 Vec::new()
             };
             for (plane, buf) in plane_bufs.into_iter().enumerate() {
-                store(plane, &buf);
                 if fh.show_frame {
                     planes.push(narrow(&buf));
                 }
+                store(plane, Cow::Owned(buf));
             }
             stages.ref_store += t_ref.elapsed();
             stages.output += t_out.elapsed();

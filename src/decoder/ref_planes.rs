@@ -15,6 +15,7 @@
 //! published row is never written again — so no sample is written
 //! while a shared slice covers it.
 
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,6 +66,8 @@ impl std::fmt::Debug for RefPlanes {
 enum PlaneCells {
     U8(Box<[UnsafeCell<u8>]>),
     U16(Box<[UnsafeCell<u16>]>),
+    /// A finished high-depth plane needs no writer or cell conversion.
+    Final16(Vec<u16>),
 }
 
 impl PlaneCells {
@@ -76,20 +79,17 @@ impl PlaneCells {
         }
     }
 
-    /// The store copy of a final plane (`eight_bit`: every sample is
-    /// below 256 and is kept in a byte).
-    fn from_samples(samples: &[u16], eight_bit: bool) -> Self {
+    fn from_samples(samples: Cow<'_, [u16]>, eight_bit: bool) -> Self {
         if eight_bit {
             Self::U8(samples.iter().map(|&v| UnsafeCell::new(v as u8)).collect())
         } else {
-            Self::U16(samples.iter().map(|&v| UnsafeCell::new(v)).collect())
+            Self::Final16(samples.into_owned())
         }
     }
 }
 
-/// Already-final planes handed over one at a time (the serial
-/// decode's store): each is copied once, straight into its stored
-/// width.
+/// Already-final planes handed over one at a time. Grain synthesis
+/// still needs the original planes, so only that path borrows them.
 pub(crate) struct RefPlanesBuilder {
     bufs: Vec<PlaneCells>,
     eight_bit: bool,
@@ -105,7 +105,7 @@ impl RefPlanesBuilder {
     }
 
     /// The next plane.
-    pub(crate) fn push(&mut self, samples: &[u16]) {
+    pub(crate) fn push(&mut self, samples: Cow<'_, [u16]>) {
         self.bufs
             .push(PlaneCells::from_samples(samples, self.eight_bit));
     }
@@ -138,7 +138,7 @@ impl RefPlanes {
     ) -> Arc<Self> {
         let mut builder = RefPlanesBuilder::new(eight_bit);
         for plane in planes {
-            builder.push(plane);
+            builder.push(Cow::Borrowed(plane));
         }
         builder.finish(dims, sub_y)
     }
@@ -222,6 +222,7 @@ impl RefPlanes {
             PlaneCells::U16(buf) => RefSamples::U16(unsafe {
                 std::slice::from_raw_parts(buf.as_ptr().cast::<u16>(), len)
             }),
+            PlaneCells::Final16(buf) => RefSamples::U16(&buf[..len]),
         }
     }
 
@@ -361,6 +362,7 @@ impl RefPlanesWriter {
                     d.copy_from_slice(&s[..w]);
                 }
             }
+            PlaneCells::Final16(_) => unreachable!("completed planes have no writer"),
         }
     }
 
