@@ -414,9 +414,15 @@ pub(crate) fn cdef_band_in_place<S: Sample>(
                     && (c + 1 >= ctx.mi_cols || (ctx.skip)(r, c + 1))
                     && (r + 1 >= ctx.mi_rows || c + 1 >= ctx.mi_cols || (ctx.skip)(r + 1, c + 1));
                 if !skip {
-                    let dir = match srcs[0].as_ref() {
-                        Some(src0) => cdef_direction_src(ctx, src0, r, c),
-                        None => (0, 0),
+                    // With no primary strength, §7.15.1 selects direction
+                    // zero on every plane, even for a secondary-only filter.
+                    let p = ctx.cdef_params;
+                    let i = idx as usize;
+                    let needs_dir = p.cdef_y_pri_strength[i] != 0
+                        || (num_planes > 1 && p.cdef_uv_pri_strength[i] != 0);
+                    let dir = match &srcs[0] {
+                        Some(src0) if needs_dir => cdef_direction_src(ctx, src0, r, c),
+                        _ => (0, 0),
                     };
                     cdef_block_dir_src(ctx, srcs, dst_planes, dst_row0, num_planes, r, c, idx, dir);
                 }
@@ -929,53 +935,20 @@ pub(crate) fn cdef_filter_block_src<S: Sample>(
     // the picture-edge blocks). 32 % of a 12 MP still decode was the
     // general path.
     if y0 >= 2 && x0 >= 2 && y0 + h + 2 <= plane_h && x0 + w + 2 <= plane_w {
-        // A zero-strength tap adds nothing to the sum (`constrain` is
-        // 0 at threshold 0), so only the taps of a nonzero strength are
-        // listed: four primary and / or eight secondary.
-        let mut taps = [CdefTap::default(); 12];
-        let mut n = 0;
-        let mut total_weight = 0;
-        for k in 0..2usize {
-            for sign in [-1i32, 1i32] {
-                if pri_str != 0 {
-                    let (dy, dx) = (CDEF_DIRECTIONS[dir_p][k][0], CDEF_DIRECTIONS[dir_p][k][1]);
-                    taps[n] = CdefTap {
-                        offset: (sign * dy) as isize * src_cols as isize + (sign * dx) as isize,
-                        weight: pri_taps[k],
-                        strength: pri_str,
-                        adj: pri_adj.min(31),
-                    };
-                    total_weight += pri_taps[k];
-                    n += 1;
-                }
-                if sec_str != 0 {
-                    for d2 in [dir_s0, dir_s1] {
-                        let (dy, dx) = (CDEF_DIRECTIONS[d2][k][0], CDEF_DIRECTIONS[d2][k][1]);
-                        taps[n] = CdefTap {
-                            offset: (sign * dy) as isize * src_cols as isize + (sign * dx) as isize,
-                            weight: sec_taps[k],
-                            strength: sec_str,
-                            adj: sec_adj.min(31),
-                        };
-                        total_weight += sec_taps[k];
-                        n += 1;
-                    }
-                }
-            }
-        }
-        // The final `Clip3( min, max, x + delta )` over the twelve
-        // neighbours can only bind when the listed weights total more
-        // than 16. Each `constrain` term is bounded by its own
-        // difference, so with `D` the largest positive difference of a
-        // listed tap and total weight `T`: `sum <= T * D`, and `delta =
-        // ( 8 + sum ) >> 4 <= D` whenever `( T - 16 ) * D < 8` — always
-        // for `T <= 16` (`D = 0` gives `delta <= 0`); likewise `delta
-        // >= -N` for the largest negative difference `N` (`( 7 - T * N
-        // ) >> 4 >= -N` iff `7 + ( 16 - T ) * N >= 0`). `x + delta`
-        // then lies between two listed neighbours (or is `x`), inside
-        // the envelope of all twelve, and the clip is the identity:
-        // one strength alone (weights total 12) needs no envelope.
-        let envelope = total_weight > 16;
+        // Group equal-weight taps by distance for both paths.
+        let offset = |d: usize, k: usize, sign: i32| {
+            let [dy, dx] = CDEF_DIRECTIONS[d][k];
+            (sign * dy) as isize * src_cols as isize + (sign * dx) as isize
+        };
+        let pri: [(isize, i32); 4] = core::array::from_fn(|i| {
+            let (k, sign) = (i / 2, if i % 2 == 0 { -1 } else { 1 });
+            (offset(dir_p, k, sign), pri_taps[k])
+        });
+        let sec: [(isize, i32); 8] = core::array::from_fn(|i| {
+            let (k, sign) = (i / 4, if i / 2 % 2 == 0 { -1 } else { 1 });
+            let d2 = if i % 2 == 0 { dir_s0 } else { dir_s1 };
+            (offset(d2, k, sign), sec_taps[k])
+        });
         let geom = (
             y0 as usize - src.row0,
             x0 as usize,
@@ -990,23 +963,6 @@ pub(crate) fn cdef_filter_block_src<S: Sample>(
             all(target_arch = "wasm32", target_feature = "simd128")
         ))]
         {
-            // Every primary and secondary tap, listed whatever the
-            // strengths (`taps` above holds only the nonzero-strength
-            // ones, so its slots move with them); the kernels skip the
-            // taps of a zero strength.
-            let offset = |d: usize, k: usize, sign: i32| {
-                let [dy, dx] = CDEF_DIRECTIONS[d][k];
-                (sign * dy) as isize * src_cols as isize + (sign * dx) as isize
-            };
-            let pri: [(isize, i32); 4] = core::array::from_fn(|i| {
-                let (k, sign) = (i / 2, if i % 2 == 0 { -1 } else { 1 });
-                (offset(dir_p, k, sign), pri_taps[k])
-            });
-            let sec: [(isize, i32); 8] = core::array::from_fn(|i| {
-                let (k, sign) = (i / 4, if i / 2 % 2 == 0 { -1 } else { 1 });
-                let d2 = if i % 2 == 0 { dir_s0 } else { dir_s1 };
-                (offset(d2, k, sign), sec_taps[k])
-            });
             let base = geom.0 * src_cols + geom.1;
             let target = &mut dst.samples[drow0 + geom.1..];
             let done = if w == 8 {
@@ -1044,6 +1000,27 @@ pub(crate) fn cdef_filter_block_src<S: Sample>(
                 return;
             }
         }
+        // Only the scalar fallback needs a compact list of active taps.
+        let mut taps = [CdefTap::default(); 12];
+        let mut n = 0;
+        for (group, strength, adj) in [(&pri[..], pri_str, pri_adj), (&sec[..], sec_str, sec_adj)] {
+            if strength == 0 {
+                continue;
+            }
+            for &(offset, weight) in group {
+                taps[n] = CdefTap {
+                    offset,
+                    weight,
+                    strength,
+                    adj: adj.min(31),
+                };
+                n += 1;
+            }
+        }
+        // Each group has total weight 12. With only one group, the
+        // constrained differences cannot overshoot the neighbour range
+        // after division by 16, even with rounding.
+        let envelope = pri_str != 0 && sec_str != 0;
         let dst_rows = &mut dst.samples[drow0..];
         if w == 8 {
             cdef_filter_rows::<8, S>(src.samples, dst_rows, geom, &taps[..n], envelope);
@@ -1860,6 +1837,47 @@ mod tests {
             std::slice::from_mut(&mut dst),
         );
         assert_eq!(dst.samples, src_samples, "driver must copy every 8x8 cell");
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn band_uses_luma_direction_when_only_chroma_has_primary_strength() {
+        fn planes(data: &mut [[u16; 24 * 24]; 3]) -> [PlaneBuffer<'_, u16>; 3] {
+            data.each_mut().map(|samples| PlaneBuffer {
+                rows: 24,
+                cols: 24,
+                samples,
+            })
+        }
+        let mut source = [[0; 24 * 24]; 3];
+        for i in 0..24 * 24 {
+            source[0][i] = if i % 2 == 0 { 64 } else { 192 };
+            source[1][i] = 100 + ((7 * i + 3 * (i / 24)) % 13) as u16;
+            source[2][i] = 80 + (i % 3) as u16 * 3;
+        }
+        for primary in [0, 8] {
+            let mut params = make_params(5);
+            params.cdef_y_sec_strength[0] = 2;
+            params.cdef_uv_pri_strength[0] = primary;
+            params.cdef_uv_sec_strength[0] = 2;
+            let ctx = CdefFrameContext {
+                mi_rows: 6,
+                mi_cols: 6,
+                num_planes: 3,
+                bit_depth: 8,
+                subsampling_x: 0,
+                subsampling_y: 0,
+                cdef_params: &params,
+                cdef_idx: &|_, _| 0,
+                skip: &|_, _| false,
+            };
+            let mut expected = [[0; 24 * 24]; 3];
+            let mut actual = source;
+            cdef_frame(&ctx, &planes(&mut source), &mut planes(&mut expected));
+            cdef_frame_in_place(&ctx, &mut planes(&mut actual));
+            assert_ne!(expected[1], source[1]);
+            assert_eq!(actual, expected, "chroma primary = {primary}");
+        }
     }
 
     #[cfg(feature = "decoder")]

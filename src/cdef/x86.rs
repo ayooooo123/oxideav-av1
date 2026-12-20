@@ -57,10 +57,7 @@ fn constrained(d: __m128i, strength: __m128i, shift: __m128i) -> __m128i {
     let a = _mm_abs_epi16(d);
     // `a` is non-negative, so the logical shift is the arithmetic one; a
     // count of 16 or more clears every lane, as `|d| >> shift` does.
-    let limit = _mm_max_epi16(
-        _mm_sub_epi16(strength, _mm_srl_epi16(a, shift)),
-        _mm_setzero_si128(),
-    );
+    let limit = _mm_subs_epu16(strength, _mm_srl_epi16(a, shift));
     // `sign` zeroes the lanes where `d == 0`, where the magnitude is zero.
     _mm_sign_epi16(_mm_min_epi16(a, limit), d)
 }
@@ -68,7 +65,8 @@ fn constrained(d: __m128i, strength: __m128i, shift: __m128i) -> __m128i {
 /// The §7.15.3 filter over a `W × height` block whose every tap lies
 /// inside `src`: `base` is the block's first sample in `src`, `dst` starts
 /// at the block's first output sample, `pri` / `sec` are the `(offset,
-/// weight)` taps and the shifts the hoisted `dampingAdj` terms.
+/// weight)` taps grouped by distance (pairs for primary, groups of four
+/// for secondary) and the shifts the hoisted `dampingAdj` terms.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn filter<const W: usize, P: Sample>(
@@ -149,8 +147,8 @@ unsafe fn filter_sse41<const W: usize, P: Sample>(
         let ss = _mm_set1_epi16(sec_strength as i16);
         let pshift = _mm_cvtsi32_si128(pri_shift.clamp(0, 16));
         let sshift = _mm_cvtsi32_si128(sec_shift.clamp(0, 16));
-        let pri_taps = pri.map(|(off, tap)| (off, _mm_set1_epi16(tap as i16)));
-        let sec_taps = sec.map(|(off, tap)| (off, _mm_set1_epi16(tap as i16)));
+        // Constrain before adding: only the final weight is shared.
+        // Even four constrained differences fit in a signed lane.
         let zero = _mm_setzero_si128();
         let eight = _mm_set1_epi16(8);
         for y in 0..height {
@@ -160,21 +158,31 @@ unsafe fn filter_sse41<const W: usize, P: Sample>(
             let mut max = center;
             let mut sum = zero;
             if pri_strength != 0 {
-                for &(off, tap) in &pri_taps {
-                    let value = load::<W, P>(row.offset(off));
-                    min = _mm_min_epi16(min, value);
-                    max = _mm_max_epi16(max, value);
-                    let c = constrained(_mm_sub_epi16(value, center), ps, pshift);
-                    sum = _mm_add_epi16(sum, _mm_mullo_epi16(c, tap));
+                for group in pri.chunks_exact(2) {
+                    let mut pair = zero;
+                    for &(off, _) in group {
+                        let value = load::<W, P>(row.offset(off));
+                        min = _mm_min_epi16(min, value);
+                        max = _mm_max_epi16(max, value);
+                        let c = constrained(_mm_sub_epi16(value, center), ps, pshift);
+                        pair = _mm_add_epi16(pair, c);
+                    }
+                    let weight = _mm_set1_epi16(group[0].1 as i16);
+                    sum = _mm_add_epi16(sum, _mm_mullo_epi16(pair, weight));
                 }
             }
             if sec_strength != 0 {
-                for &(off, tap) in &sec_taps {
-                    let value = load::<W, P>(row.offset(off));
-                    min = _mm_min_epi16(min, value);
-                    max = _mm_max_epi16(max, value);
-                    let c = constrained(_mm_sub_epi16(value, center), ss, sshift);
-                    sum = _mm_add_epi16(sum, _mm_mullo_epi16(c, tap));
+                for group in sec.chunks_exact(4) {
+                    let mut quartet = zero;
+                    for &(off, _) in group {
+                        let value = load::<W, P>(row.offset(off));
+                        min = _mm_min_epi16(min, value);
+                        max = _mm_max_epi16(max, value);
+                        let c = constrained(_mm_sub_epi16(value, center), ss, sshift);
+                        quartet = _mm_add_epi16(quartet, c);
+                    }
+                    let weight = _mm_set1_epi16(group[0].1 as i16);
+                    sum = _mm_add_epi16(sum, _mm_mullo_epi16(quartet, weight));
                 }
             }
             // `( 8 + sum - ( sum < 0 ) ) >> 4`.
