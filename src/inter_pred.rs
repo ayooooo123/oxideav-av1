@@ -876,6 +876,27 @@ fn convolve_unscaled<R: RefSample>(
     let y0 = (start_y >> SCALE_SUBPEL_BITS) - 3;
     let phase_x = ((start_x >> shift) as u32 & SUBPEL_MASK) as usize;
     let phase_y = ((start_y >> shift) as u32 & SUBPEL_MASK) as usize;
+    // At phase zero both filters have just the centre tap (128).
+    // When neither shift discards precision, scale straight into the
+    // prediction, retaining the fractional bits needed for a later blend.
+    let sx = x0 + 3;
+    if phase_x == 0
+        && phase_y == 0
+        && sx >= 0
+        && sx + w as i32 - 1 <= last_x
+        && (1..=FILTER_BITS).contains(&inter_round0)
+        && (1..=2 * FILTER_BITS - inter_round0).contains(&inter_round1)
+    {
+        let post = 2 * FILTER_BITS - inter_round0 - inter_round1;
+        for (r, dst) in pred[..w * h].chunks_exact_mut(w).enumerate() {
+            let ry = clip3_i32(0, last_y, y0 + 3 + r as i32) as usize;
+            let base = ry * ref_stride + sx as usize;
+            for (d, &s) in dst.iter_mut().zip(&ref_plane[base..base + w]) {
+                *d = i32::from(s.wide()) << post;
+            }
+        }
+        return;
+    }
     let kx = &h_kernels[phase_x];
     let ky = &v_kernels[phase_y];
     let span = w + 7;
@@ -8684,6 +8705,32 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn whole_sample_chroma_preserves_compound_precision_at_odd_edges() {
+        // 9x5 luma, 5x3 chroma with stride 6. End on the rightmost
+        // sample and extend past the bottom of the plane.
+        for depth in [8, 10, 12] {
+            let src: [u16; 18] =
+                core::array::from_fn(|i| (i as u16 * 233) & ((1 << depth) - 1));
+            for compound in [false, true] {
+                let rv = rounding_variables(depth, compound).unwrap();
+                let mut got = [-1; 17];
+                block_inter_prediction(
+                    1, 1, 1, &src, 6, 9, 5, 1024, 1024, 1024, 1024, 4, 4, 0, 0,
+                    rv.inter_round0, rv.inter_round1, &mut got,
+                )
+                .unwrap();
+                let filter = select_interp_filter_small_block(0) as usize;
+                let want = literal_block_inter_prediction(
+                    &src, 6, 5, 3, 1024, 1024, 1024, 1024, 4, 4, filter, filter,
+                    rv.inter_round0, rv.inter_round1,
+                );
+                assert_eq!(&got[..16], want.as_slice());
+                assert_eq!(got[16], -1);
+            }
+        }
     }
 
     #[test]
