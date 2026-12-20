@@ -339,6 +339,7 @@ impl<'a> SymbolDecoder<'a> {
     /// `disable_cdf_update` was set at `init_symbol`.
     ///
     /// Returns the decoded `symbol` in `0..N`.
+    #[inline]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<u32, Error> {
         // r487 — the alphabets the coefficient and flag syntax reads
         // most (N = 2, 3, 4) run with the search and the §8.3 update
@@ -365,27 +366,21 @@ impl<'a> SymbolDecoder<'a> {
         let n = (L - 1) as u32;
         let value = self.value();
         let r8 = self.range >> 8;
-        // §8.2.6 search without a data-dependent branch: `cur( s )`
-        // strictly decreases in `s` (the CDF is non-decreasing and the
-        // `EC_MIN_PROB` term drops by 4 per step), so the loop's exit
-        // index is the number of candidates with `SymbolValue < cur`.
-        // `bound[ s + 1 ] = cur( s )`, `bound[ 0 ] = SymbolRange`; the
-        // last candidate's `cur` is never compared (the loop ends
-        // there regardless).
-        let mut bound = [0u32; L];
-        bound[0] = self.range;
-        let mut symbol: u32 = 0;
-        for s in 0..L - 1 {
-            let f = (1u32 << 15) - u32::from(cdf[s]);
-            let cur = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+        // §8.2.6: the splits are strictly decreasing. Keep the two
+        // endpoints in registers instead of indexing a boundary table
+        // with the result of the search. The last split is zero.
+        let mut prev = self.range;
+        let mut cur = 0;
+        let mut symbol = 0u32;
+        for (s, &entry) in cdf[..L - 2].iter().enumerate() {
+            let f = ((1 << 15) - u32::from(entry)) >> EC_PROB_SHIFT;
+            let split = ((r8 * f) >> (7 - EC_PROB_SHIFT))
                 + EC_MIN_PROB * (n - s as u32 - 1);
-            bound[s + 1] = cur;
-            if s + 2 < L {
-                symbol += u32::from(value < cur);
-            }
+            let below = value < split;
+            prev = if below { split } else { prev };
+            cur = if below { cur } else { cur.max(split) };
+            symbol += u32::from(below);
         }
-        let prev = bound[symbol as usize % L];
-        let cur = bound[(symbol as usize + 1) % L];
         self.range = prev - cur;
         self.value_reg = self.value_reg.wrapping_sub(u64::from(cur) << 48);
         self.renormalize()?;
@@ -518,6 +513,7 @@ impl<'a> SymbolDecoder<'a> {
     /// arithmetic precision error, etc.); we surface it as
     /// [`Error::SymbolStateInvariantBroken`] rather than allowing the
     /// decoder to continue from an undefined state.
+    #[inline(always)]
     fn check_post_renorm_invariants(&self) -> Result<(), Error> {
         Self::check_state_invariants(self.value(), self.range)
     }
@@ -525,6 +521,7 @@ impl<'a> SymbolDecoder<'a> {
     #[cfg(feature = "decoder")]
     /// The two §8.2.6 invariants over an explicit `(SymbolValue,
     /// SymbolRange)` pair.
+    #[inline(always)]
     fn check_state_invariants(value: u32, range: u32) -> Result<(), Error> {
         const SYMBOL_RANGE_MIN: u32 = 1 << 15; // 32768
         const SYMBOL_RANGE_MAX: u32 = (1 << 16) - 1; // 65535
@@ -546,6 +543,7 @@ impl<'a> SymbolDecoder<'a> {
     /// the CDF update can be omitted because the modified values are
     /// never reused — we honour that by feeding a fresh local array
     /// each call, so any adaptation that does happen is discarded.
+    #[inline]
     pub fn read_bool(&mut self) -> Result<u32, Error> {
         // §8.2.6 over `[ 1 << 14, 1 << 15, 0 ]` evaluated directly:
         // `cur( 0 ) = ( ( SymbolRange >> 8 ) * ( ( 1 << 14 ) >> 6 ) >> 1 )
@@ -1270,6 +1268,26 @@ mod tests {
             check(1 << 15, 1 << 15).unwrap_err(),
             Error::SymbolStateInvariantBroken
         );
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn fixed_alphabets_match_the_search_loop_at_every_split() {
+        let bytes = [0x21, 0xe5, 0x17, 0xab, 0x42, 0xf9, 0x03, 0x81];
+        for base in [&[16384u16, 32768, 0][..], &[1, 32767, 32768, 16],
+                     &[8192, 16384, 24576, 32768, 32], &[0, 0, 32768, 32768, 0]] {
+            for freeze in [false, true] {
+                let mut fast = SymbolDecoder::init_symbol(&bytes, bytes.len(), freeze).unwrap();
+                let mut slow = SymbolDecoder::init_symbol(&bytes, bytes.len(), freeze).unwrap();
+                let mut a = base.to_vec();
+                let mut b = base.to_vec();
+                for _ in 0..64 {
+                    assert_eq!(fast.read_symbol(&mut a).unwrap(), slow.read_symbol_any(&mut b).unwrap());
+                    assert_eq!((fast.value_reg, fast.range, fast.position()), (slow.value_reg, slow.range, slow.position()));
+                    assert_eq!(a, b);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "decoder")]
