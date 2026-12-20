@@ -817,6 +817,71 @@ mod simd;
 #[path = "inter_pred/simd_tests.rs"]
 mod simd_tests;
 
+// A compound prediction needs two signed blocks. OBMC needs its output
+// and one neighbouring block. Lend buffers without holding a borrow
+// across prediction, including on the error paths.
+type PredictionPool<T> = std::cell::RefCell<[Vec<T>; 2]>;
+
+thread_local! {
+    static PREDICTIONS: PredictionPool<i32> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+    static PIXELS: PredictionPool<u16> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+struct PredScratch<T: 'static> {
+    pool: &'static std::thread::LocalKey<PredictionPool<T>>,
+    data: Vec<T>,
+    len: usize,
+}
+
+impl<T: Copy + Default> PredScratch<T> {
+    fn take(
+        pool: &'static std::thread::LocalKey<PredictionPool<T>>,
+        w: usize,
+        h: usize,
+    ) -> Result<Self, crate::Error> {
+        if w == 0 || h == 0 || w > 256 || h > 256 {
+            return Err(crate::Error::PartitionWalkOutOfRange);
+        }
+        let len = w * h;
+        let mut data =
+            pool.with_borrow_mut(|[a, b]| core::mem::take(if a.is_empty() { b } else { a }));
+        // The predictors overwrite the visible block. Keep larger buffers
+        // initialized but expose only this block, not the previous tail.
+        if data.len() < len {
+            data.try_reserve_exact(len - data.len())
+                .map_err(|_| crate::Error::PartitionWalkOutOfRange)?;
+            data.resize(len, T::default());
+        }
+        Ok(Self { pool, data, len })
+    }
+}
+
+impl<T> core::ops::Deref for PredScratch<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.data[..self.len]
+    }
+}
+
+impl<T> core::ops::DerefMut for PredScratch<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.data[..self.len]
+    }
+}
+
+impl<T> Drop for PredScratch<T> {
+    fn drop(&mut self) {
+        let _ = self.pool.try_with(|pool| {
+            if let Some(slot) = pool.borrow_mut().iter_mut().find(|v| v.is_empty()) {
+                *slot = core::mem::take(&mut self.data);
+            }
+        });
+    }
+}
+
 thread_local! {
     /// Per-thread §7.11.3.4 scratch: the `intermediate` array and one
     /// edge-extended reference row, reused across blocks so the
@@ -1598,8 +1663,7 @@ pub struct WedgeInterIntraInfo<'a> {
 /// (§7.11.3.4) with the same `(plane, subsampling_*, frame_*,
 /// interp_filter_*, inter_round0, inter_round1)` shared across refs.
 ///
-/// Allocates the `w * h` `i32` buffer fallibly (returns
-/// `Error::PartitionWalkOutOfRange` on alloc failure).
+/// Borrows `w * h` signed samples until the blend has consumed them.
 #[allow(clippy::too_many_arguments)]
 fn predict_inter_per_ref(
     r: &PredictInterRef<'_>,
@@ -1616,7 +1680,7 @@ fn predict_inter_per_ref(
     interp_filter_y: u8,
     inter_round0: u32,
     inter_round1: u32,
-) -> Result<Vec<i32>, crate::Error> {
+) -> Result<PredScratch<i32>, crate::Error> {
     let mvs = motion_vector_scaling(
         plane,
         subsampling_x,
@@ -1630,11 +1694,7 @@ fn predict_inter_per_ref(
         r.mv,
     )?;
 
-    let mut pred: Vec<i32> = Vec::new();
-    if pred.try_reserve_exact(w * h).is_err() {
-        return Err(crate::Error::PartitionWalkOutOfRange);
-    }
-    pred.resize(w * h, 0);
+    let mut pred = PredScratch::take(&PREDICTIONS, w, h)?;
 
     match r.ref_plane {
         RefSamples::U8(ref_plane) => {
@@ -2104,12 +2164,8 @@ fn predict_inter_per_ref_warp(
     warp_params: [i32; 6],
     inter_round0: u32,
     inter_round1: u32,
-) -> Result<Vec<i32>, crate::Error> {
-    let mut pred: Vec<i32> = Vec::new();
-    if pred.try_reserve_exact(w * h).is_err() {
-        return Err(crate::Error::PartitionWalkOutOfRange);
-    }
-    pred.resize(w * h, 0);
+) -> Result<PredScratch<i32>, crate::Error> {
+    let mut pred = PredScratch::take(&PREDICTIONS, w, h)?;
 
     // av1-spec p.257 line 14369: "i8 = 0..((h-1) >> 3) and for j8 =
     // 0..((w-1) >> 3)". The inclusive upper bound expressed as
@@ -2210,7 +2266,7 @@ fn predict_inter_one_ref(
     inter_round1: u32,
     warp: Option<&WarpDriverParams>,
     effective_local_valid: bool,
-) -> Result<Vec<i32>, crate::Error> {
+) -> Result<PredScratch<i32>, crate::Error> {
     // ---------- §7.11.3.1 step 6/7 — derive useWarp ----------
     //
     // Step 6 invokes §7.11.3.6 setup_shear on `gm_params[refFrame]`
@@ -2519,7 +2575,7 @@ fn obmc_walk_axis(
         )?;
 
         // §7.11.3.9 step 7 — Clip1 on the i32 prediction.
-        let mut obmc_pred_u16 = vec![0u16; fit_w * fit_h];
+        let mut obmc_pred_u16 = PredScratch::take(&PIXELS, fit_w, fit_h)?;
         clip1_single_ref(bit_depth, &obmc_pred_i32, &mut obmc_pred_u16)?;
 
         // §7.11.3.9 step 8 — overlap blend against the per-block
@@ -5360,72 +5416,6 @@ pub struct RefFrameStoreEntry<'a> {
     pub height: u32,
 }
 
-/// §7.11.3.1 single forward-reference translational reconstruction —
-/// drives one decoded inter block from mode-info into a `CurrFrame`
-/// plane.
-///
-/// This is the smallest end-to-end mode-info → reconstructed-plane
-/// arc: it performs the §7.11.3.1 step-5 / §7.11.3.3 ref-buffer
-/// resolution (`refIdx = ref_frame_idx[ ref_frame - LAST_FRAME ]`,
-/// `ref = FrameStore[ refIdx ]`), runs [`predict_inter`] for the
-/// SIMPLE single-ref translational arm (no warp / OBMC / compound /
-/// inter-intra), then performs the §7.11.3.1 final step
-/// `CurrFrame[plane][y+i][x+j] = Clip1(preds[0][i][j])` by copying the
-/// predicted block into `curr_plane` at plane coordinates `(x, y)`.
-///
-/// Inputs (all from av1-spec §7.11.3):
-///   * `mode_info` — decoded `(RefFrame[0], Mvs[..][0])`.
-///   * `ref_frame_idx` — §6.8.2 `ref_frame_idx[ 0..REFS_PER_FRAME ]`
-///     mapping each `RefFrame - LAST_FRAME` to a `FrameStore` slot.
-///   * `frame_store` — the decoder's frame store, indexed by the
-///     resolved `refIdx` (per-plane resolved, see
-///     [`RefFrameStoreEntry`]).
-///   * `(x, y, w, h)` — the §7.11.3.1 prediction region top-left and
-///     size in `curr_plane` samples.
-///   * `(plane, subsampling_x, subsampling_y, bit_depth, frame_width,
-///     frame_height, interp_filter_x, interp_filter_y)` — the same
-///     [`predict_inter`] context arguments.
-///   * `curr_plane` / `curr_stride` — the `CurrFrame[plane]` buffer
-///     and its column stride the predicted block is stitched into.
-///
-/// Returns [`crate::Error::PartitionWalkOutOfRange`] for caller-bug
-/// arguments: an `INTRA_FRAME` (0) or out-of-range `ref_frame`, an
-/// out-of-range resolved `refIdx`, a `curr_plane` too small for the
-/// `(x, y, w, h)` write region, or anything [`predict_inter`] itself
-/// rejects.
-#[allow(clippy::large_enum_variant)]
-enum PredScratch {
-    Stack([u16; 4096], usize),
-    Heap(Vec<u16>),
-}
-
-impl PredScratch {
-    #[inline]
-    fn new(len: usize) -> Self {
-        if len <= 4096 {
-            Self::Stack([0u16; 4096], len)
-        } else {
-            Self::Heap(vec![0u16; len])
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [u16] {
-        match self {
-            Self::Stack(buf, len) => &mut buf[..*len],
-            Self::Heap(v) => v.as_mut_slice(),
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u16] {
-        match self {
-            Self::Stack(buf, len) => &buf[..*len],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-}
-
 #[inline]
 fn stitch_pred_at(
     dst_x: i32,
@@ -5501,7 +5491,7 @@ fn reconstruct_inter_block_at(
         ref_height: entry.height,
         mv: mode_info.mv,
     }];
-    let mut pred_out = PredScratch::new(w * h);
+    let mut pred_out = PredScratch::take(&PIXELS, w, h)?;
     predict_inter(
         plane,
         x,
@@ -5523,19 +5513,21 @@ fn reconstruct_inter_block_at(
         None,
         None,
         None,
-        pred_out.as_mut_slice(),
+        &mut pred_out,
     )?;
     stitch_pred_at(
         dst_x,
         dst_y,
         w,
         h,
-        pred_out.as_slice(),
+        &pred_out,
         curr_plane,
         curr_stride,
     )
 }
 
+/// Reconstruct one single-reference translational block into the current
+/// plane. Clip the write to the portion that fits at the right and bottom.
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_inter_block(
     mode_info: InterModeInfo,
@@ -5666,7 +5658,7 @@ fn reconstruct_inter_block_warp_at(
     }];
 
     // ---------- §7.11.3.1 steps 1-13 — WARP prediction into scratch ---
-    let mut pred_out = PredScratch::new(w * h);
+    let mut pred_out = PredScratch::take(&PIXELS, w, h)?;
     predict_inter(
         plane,
         x,
@@ -5688,7 +5680,7 @@ fn reconstruct_inter_block_warp_at(
         /* inter_intra */ None,
         Some(warp),
         /* obmc */ None,
-        pred_out.as_mut_slice(),
+        &mut pred_out,
     )?;
 
     stitch_pred_at(
@@ -5696,7 +5688,7 @@ fn reconstruct_inter_block_warp_at(
         dst_y,
         w,
         h,
-        pred_out.as_slice(),
+        &pred_out,
         curr_plane,
         curr_stride,
     )
@@ -5836,7 +5828,7 @@ fn reconstruct_inter_block_obmc_at(
     }];
 
     // ---------- §7.11.3.1 steps 1-13 + §7.11.3.9-10 OBMC post-step ---
-    let mut pred_out = PredScratch::new(w * h);
+    let mut pred_out = PredScratch::take(&PIXELS, w, h)?;
     predict_inter(
         plane,
         x,
@@ -5858,7 +5850,7 @@ fn reconstruct_inter_block_obmc_at(
         /* inter_intra */ None,
         /* warp */ None,
         Some(obmc),
-        pred_out.as_mut_slice(),
+        &mut pred_out,
     )?;
 
     stitch_pred_at(
@@ -5866,7 +5858,7 @@ fn reconstruct_inter_block_obmc_at(
         dst_y,
         w,
         h,
-        pred_out.as_slice(),
+        &pred_out,
         curr_plane,
         curr_stride,
     )
@@ -6231,7 +6223,7 @@ fn reconstruct_inter_block_compound_at(
     };
 
     // ---------- §7.11.3.1 steps 1-14 — compound prediction ----------
-    let mut pred_out = PredScratch::new(w * h);
+    let mut pred_out = PredScratch::take(&PIXELS, w, h)?;
     predict_inter(
         plane,
         x,
@@ -6253,7 +6245,7 @@ fn reconstruct_inter_block_compound_at(
         /* inter_intra */ None,
         warp,
         /* obmc */ None,
-        pred_out.as_mut_slice(),
+        &mut pred_out,
     )?;
 
     stitch_pred_at(
@@ -6261,7 +6253,7 @@ fn reconstruct_inter_block_compound_at(
         dst_y,
         w,
         h,
-        pred_out.as_slice(),
+        &pred_out,
         curr_plane,
         curr_stride,
     )
@@ -6493,9 +6485,12 @@ fn reconstruct_inter_block_interintra_at(
     let fit_w = w.min(curr_stride - px);
     let fit_h = h.min(plane_rows - py);
 
-    let mut pred_out = PredScratch::new(w * h);
+    let mut pred_out = PredScratch::take(&PIXELS, w, h)?;
     {
-        let pred_slice = pred_out.as_mut_slice();
+        let pred_slice = &mut pred_out[..];
+        if fit_w != w || fit_h != h {
+            pred_slice.fill(0);
+        }
         for i in 0..fit_h {
             let src = (py + i) * curr_stride + px;
             let dst = i * w;
@@ -6561,7 +6556,7 @@ fn reconstruct_inter_block_interintra_at(
         wedge_params,
         warp,
         None,
-        pred_out.as_mut_slice(),
+        &mut pred_out,
     )?;
 
     stitch_pred_at(
@@ -6569,7 +6564,7 @@ fn reconstruct_inter_block_interintra_at(
         dst_y,
         w,
         h,
-        pred_out.as_slice(),
+        &pred_out,
         curr_plane,
         curr_stride,
     )
@@ -8705,6 +8700,41 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn predictions_shrink_after_a_large_compound_block_and_a_bad_reference() {
+        let a = [3751u16; 32 * 32];
+        let b = [102u16; 32 * 32];
+        let reference = |plane| PredictInterRef {
+            ref_plane: RefSamples::U16(plane),
+            ref_stride: 32,
+            ref_upscaled_width: 32,
+            ref_width: 32,
+            ref_height: 32,
+            mv: [0, 0],
+        };
+        for (w, h, depth, second, expected) in [
+            (32, 32, 12, Some(&a[..]), Some(1927)),
+            (16, 8, 10, Some(&a[..1]), None),
+            (4, 4, 8, None, Some(102)),
+            (8, 4, 12, Some(&a[..]), Some(1927)),
+        ] {
+            let refs = [reference(&b), reference(second.unwrap_or(&b))];
+            let mut output = vec![u16::MAX; w * h + 1];
+            let result = predict_inter(
+                0, 0, 0, w, h, crate::cdf::MOTION_MODE_SIMPLE, second.is_some(), false,
+                depth, 0, 0, 32, 32, EIGHTTAP, EIGHTTAP, &refs,
+                second.map(|_| CompoundParams::Average), None, None, None, &mut output,
+            );
+            if let Some(value) = expected {
+                result.unwrap();
+                assert!(output[..w * h].iter().all(|&v| v == value));
+            } else {
+                assert!(matches!(result, Err(crate::Error::PartitionWalkOutOfRange)));
+            }
+            assert_eq!(output[w * h], u16::MAX);
+        }
     }
 
     #[test]
