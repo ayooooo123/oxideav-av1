@@ -118,6 +118,9 @@ mod simd;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[path = "loop_filter/wasm.rs"]
 mod simd;
+#[cfg(all(feature = "decoder", target_arch = "x86_64", target_feature = "sse2"))]
+#[path = "loop_filter/x86.rs"]
+mod x86;
 #[cfg(all(
     test,
     any(
@@ -1473,6 +1476,45 @@ fn edge_kernel<S: Sample, const T: usize>(
             }
         }
     }
+    let Some(out) = filter_taps(taps, st) else {
+        return;
+    };
+    // The outer two taps never change, except in the four-tap filter.
+    let (first, last) = if T == 4 { (0, T) } else { (1, T - 1) };
+    if across == 1 {
+        for l in 0..LANES {
+            let base = q0 + l * along - h;
+            let run = &mut s[base + first..base + last];
+            for (k, v) in run.iter_mut().enumerate() {
+                *v = S::narrow(out[first + k][l]);
+            }
+        }
+    } else if along == 1 {
+        for (k, tap) in out.iter().enumerate().take(last).skip(first) {
+            let base = q0 + k * across - h * across;
+            let run = &mut s[base..base + LANES];
+            for l in 0..LANES {
+                run[l] = S::narrow(tap[l]);
+            }
+        }
+    } else {
+        for (k, tap) in out.iter().enumerate().take(last).skip(first) {
+            for (l, &v) in tap.iter().enumerate() {
+                s[q0 + l * along + k * across - h * across] = S::narrow(v);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "decoder")]
+#[allow(clippy::needless_range_loop)]
+#[inline(always)]
+fn filter_taps<const T: usize>(taps: [Lanes; T], st: &EdgeStrength) -> Option<[Lanes; T]> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if st.half <= 2048 {
+        return x86::filter(taps, st);
+    }
+    let h = T / 2;
     let (p1, p0, q0v, q1) = (&taps[h - 2], &taps[h - 1], &taps[h], &taps[h + 1]);
 
     // §7.14.6.2 masks per lane.
@@ -1492,7 +1534,7 @@ fn edge_kernel<S: Sample, const T: usize>(
         blocked = or(blocked, exceeds(q3, q2, st.limit));
     }
     if blocked.iter().all(|&b| b) {
-        return;
+        return None;
     }
     // `flat` / `flat2` hold where the lane is NOT flat.
     let mut rough = [true; LANES];
@@ -1589,33 +1631,7 @@ fn edge_kernel<S: Sample, const T: usize>(
         }
     }
 
-    // Write back the taps an arm can change (all but the outer two,
-    // which no filter writes — at size 4 the narrow filter reaches
-    // every tap read).
-    let (first, last) = if T == 4 { (0, T) } else { (1, T - 1) };
-    if across == 1 {
-        for l in 0..LANES {
-            let base = q0 + l * along - h;
-            let run = &mut s[base + first..base + last];
-            for (k, v) in run.iter_mut().enumerate() {
-                *v = S::narrow(out[first + k][l]);
-            }
-        }
-    } else if along == 1 {
-        for (k, tap) in out.iter().enumerate().take(last).skip(first) {
-            let base = q0 + k * across - h * across;
-            let run = &mut s[base..base + LANES];
-            for l in 0..LANES {
-                run[l] = S::narrow(tap[l]);
-            }
-        }
-    } else {
-        for (k, tap) in out.iter().enumerate().take(last).skip(first) {
-            for (l, &v) in tap.iter().enumerate() {
-                s[q0 + l * along + k * across - h * across] = S::narrow(v);
-            }
-        }
-    }
+    Some(out)
 }
 
 // =====================================================================
@@ -2692,6 +2708,37 @@ mod tests {
             }
             assert_eq!(got, want, "case {case}");
             assert_ne!(want, base, "case {case} filtered nothing");
+        }
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn four_lanes_choose_independent_filter_widths_at_high_values() {
+        // Simultaneously force blocked, narrow, 8-tap and 14-tap
+        // decisions. At 12 bits the wide sum exceeds i16::MAX.
+        for depth in [8, 10, 12] {
+            let unit = 1 << (depth - 8);
+            let max = (1 << depth) - 1;
+            let mut input = [0u16; 14 * 4];
+            for (k, row) in input.chunks_exact_mut(4).enumerate() {
+                let edge = if k < 7 { max } else { max - 12 * unit };
+                row[0] = if k < 7 { max as u16 } else { 0 };
+                row[1] = (edge - if k == 5 { 3 * unit } else { 0 }) as u16;
+                row[2] = (edge - if k == 1 { 3 * unit } else { 0 }) as u16;
+                row[3] = edge as u16;
+            }
+            let mut reference = input;
+            let mut plane = PlaneBuffer { rows: 14, cols: 4, samples: &mut reference };
+            for x in 0..4 {
+                sample_filtering(&mut plane, x, 7, 0, 24, 96, 1, 0, 1, 16, depth);
+            }
+            let mut actual = input;
+            filter_edge4(&mut actual, 7 * 4, 1, 4, 16, 0, 24, 96, 1, depth);
+            assert_eq!(actual, reference);
+            for (lane, count) in [0, 2, 6, 12].into_iter().enumerate() {
+                let changed = (0..14).map(|r| 4 * r + lane).filter(|&i| actual[i] != input[i]).count();
+                assert_eq!(changed, count, "depth {depth}, lane {lane}");
+            }
         }
     }
 
