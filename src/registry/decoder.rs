@@ -29,6 +29,9 @@ use crate::sequence_header::SequenceHeader;
 /// `params.codec_id` is threaded through so [`Decoder::codec_id`]
 /// reports the resolved id.
 ///
+/// A packet marked `discard` updates the reference slots but emits no
+/// pictures. Use it for seek preroll, not for pictures to be displayed.
+///
 /// ## Options
 ///
 /// | key | values | default |
@@ -309,7 +312,7 @@ impl Decoder for Av1Decoder {
             for record in records {
                 let frames = self
                     .session
-                    .decode_temporal_unit_pipelined(&record.payload)
+                    .decode_packet(&record.payload, packet.flags.discard)
                     .map_err(|e| CoreError::invalid(format!("oxideav-av1: {e}")))?;
                 push(&mut self.queue, &self.session, frames);
             }
@@ -318,7 +321,7 @@ impl Decoder for Av1Decoder {
             // demuxer framing).
             let frames = self
                 .session
-                .decode_temporal_unit_pipelined(&packet.data)
+                .decode_packet(&packet.data, packet.flags.discard)
                 .map_err(|e| CoreError::invalid(format!("oxideav-av1: {e}")))?;
             push(&mut self.queue, &self.session, frames);
         }

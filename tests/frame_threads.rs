@@ -173,6 +173,73 @@ fn deterministic_frame_thread_stress_matches_every_serial_picture() {
 }
 
 #[test]
+fn discarded_preroll_preserves_every_retained_picture_and_its_timestamp() {
+    let fixtures = corpus();
+    for name in [
+        "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF",
+        "R427_SELF_GOP_64X64_Q60_10BIT_420_IVF",
+        "FILM_GRAIN_GOP_176X144_IVF",
+        "SHOW_EXISTING_FRAME_IVF",
+    ] {
+        let (_, ivf) = fixtures.iter().find(|(n, _)| n == name).unwrap();
+        let reference = decode(ivf, &ExecutionContext::serial(), true).unwrap();
+        let mut input = packets(ivf, true);
+        assert!(reference.len() > 1);
+        for threads in [1, 4] {
+            for prefix in [true, false] {
+                let mut dec = make_decoder(&CodecParameters::video(CODEC_ID_STR.into())).unwrap();
+                dec.set_execution_context(&ExecutionContext::with_threads(threads));
+                let mut out = Vec::new();
+                let end = input.len() - 1;
+                for (i, packet) in input.iter_mut().enumerate() {
+                    // Also interleave discards with output still on workers.
+                    packet.flags.discard = if prefix { i < end } else { i % 2 == 1 };
+                    dec.send_packet(packet).unwrap();
+                    drain(dec.as_mut(), &mut out).unwrap();
+                }
+                dec.flush().unwrap();
+                drain(dec.as_mut(), &mut out).unwrap();
+                let expected: Vec<_> = reference
+                    .iter()
+                    .filter(|f| input.iter().any(|p| p.pts == f.pts && !p.flags.discard))
+                    .collect();
+                assert!(!expected.is_empty() && expected.len() < reference.len(), "{name}");
+                assert_eq!(out.iter().collect::<Vec<_>>(), expected, "{name}, {threads}");
+            }
+        }
+    }
+}
+
+#[test]
+fn discarding_a_whole_key_packet_still_allows_show_existing() {
+    let (_, ivf) = corpus()
+        .into_iter()
+        .find(|(name, _)| name == "TINY_I_ONLY_16X16_IVF")
+        .unwrap();
+    let reference = decode(&ivf, &ExecutionContext::serial(), false).unwrap();
+    let mut packet = packets(&ivf, false).pop().unwrap();
+    packet.flags.discard = true;
+    for threads in [1, 4] {
+        let mut dec = make_decoder(&CodecParameters::video(CODEC_ID_STR.into())).unwrap();
+        dec.set_execution_context(&ExecutionContext::with_threads(threads));
+        dec.send_packet(&packet).unwrap();
+        assert!(matches!(dec.receive_frame(), Err(Error::NeedMore)));
+        let mut replay = Packet::new(0, packet.time_base, vec![0x1a, 0x01, 0x88]);
+        replay.flags.discard = true;
+        dec.send_packet(&replay).unwrap();
+        replay.flags.discard = false;
+        replay.pts = Some(211);
+        dec.send_packet(&replay).unwrap();
+        dec.flush().unwrap();
+        let mut out = Vec::new();
+        drain(dec.as_mut(), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pts, replay.pts);
+        assert_eq!(out[0].planes, reference[0].planes);
+    }
+}
+
+#[test]
 fn changing_budgets_preserves_pending_output_and_reference_state() {
     let (_, ivf) = corpus()
         .into_iter()

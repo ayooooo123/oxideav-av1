@@ -644,14 +644,24 @@ impl PendingSpecFrame {
 #[allow(clippy::too_many_arguments)]
 fn decode_or_defer(
     s: &SequenceHeader,
-    fh: FrameHeader,
+    mut fh: FrameHeader,
     tiles: Vec<TilePayload>,
     refs: &mut SessionRefs,
     out: &mut Vec<PendingSpecFrame>,
     stages: &mut DecodeStageTimings,
     threads: usize,
     jobs: Option<&mut FrameJobs>,
+    discard: bool,
 ) -> Result<(), Error> {
+    if discard {
+        // The header and tile framing are complete. Only §7.20 slots
+        // survive a coded frame, so a leaf needs no reconstruction.
+        if fh.refresh_frame_flags == 0 {
+            return Ok(());
+        }
+        // Keep the reference and all saved state, not the display copy.
+        fh.show_frame = false;
+    }
     let mask = slots_read(&fh);
     let frame_samples = fh
         .frame_size
@@ -3129,6 +3139,7 @@ impl SpecDecodeSession {
             &mut self.stages,
             self.threads,
             None,
+            false,
         )?;
         out.into_iter().map(PendingSpecFrame::into_frame).collect()
     }
@@ -3156,6 +3167,16 @@ impl SpecDecodeSession {
         &mut self,
         payload: &[u8],
     ) -> Result<Vec<PendingSpecFrame>, Error> {
+        self.decode_packet(payload, false)
+    }
+
+    /// The registry may discard a packet's display pictures during seek
+    /// preroll. This applies only to this packet, never to queued output.
+    pub(crate) fn decode_packet(
+        &mut self,
+        payload: &[u8],
+        discard: bool,
+    ) -> Result<Vec<PendingSpecFrame>, Error> {
         let mut out = Vec::new();
         self.stages = DecodeStageTimings::default();
         decode_temporal_unit_spec(
@@ -3169,6 +3190,7 @@ impl SpecDecodeSession {
             &mut self.stages,
             self.threads,
             Some(&mut self.jobs),
+            discard,
         )?;
         Ok(out)
     }
@@ -3462,6 +3484,7 @@ fn decode_temporal_unit_spec(
     stages: &mut DecodeStageTimings,
     threads: usize,
     mut jobs: Option<&mut FrameJobs>,
+    discard: bool,
 ) -> Result<(), Error> {
     // §5.9.1 `SeenFrameHeader` state: `Some` between a frame's
     // `OBU_FRAME_HEADER` and the tile group whose `tg_end ==
@@ -3557,7 +3580,8 @@ fn decode_temporal_unit_spec(
                         .cloned()
                         .flatten()
                         .ok_or(Error::PartitionWalkOutOfRange)?;
-                    if jobs.is_some() && threads > 1 {
+                    // A discarded show-existing KEY still refreshes the slots below.
+                    if !discard && jobs.is_some() && threads > 1 {
                         out.push(PendingSpecFrame(
                             PendingState::Existing(
                                 Arc::clone(&cell),
@@ -3566,7 +3590,7 @@ fn decode_temporal_unit_spec(
                             ),
                             (refs.info.upscaled_width[idx], refs.info.frame_height[idx]),
                         ));
-                    } else {
+                    } else if !discard {
                         out.push(PendingSpecFrame::ready(output_existing_frame(
                             &*cell.wait()?,
                             s,
@@ -3656,6 +3680,7 @@ fn decode_temporal_unit_spec(
                         stages,
                         threads,
                         jobs.as_deref_mut(),
+                        discard,
                     )?;
                 }
             }
@@ -3693,6 +3718,7 @@ fn decode_temporal_unit_spec(
                     stages,
                     threads,
                     jobs.as_deref_mut(),
+                    discard,
                 )?;
             }
             _ => return Err(Error::PartitionWalkOutOfRange),
