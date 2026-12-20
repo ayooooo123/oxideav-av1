@@ -233,9 +233,15 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     #[cfg(feature = "decoder")]
+    #[inline]
+    pub(crate) fn replaying(&self) -> bool {
+        self.tape_mode == TAPE_REPLAY
+    }
+
+    #[cfg(feature = "decoder")]
     /// The next tape entry of a replaying decoder.
     #[inline]
-    fn tape_next(&mut self) -> Result<u32, Error> {
+    pub(crate) fn tape_next(&mut self) -> Result<u32, Error> {
         match self.tape_src.get(self.tape_pos) {
             Some(&v) => {
                 self.tape_pos += 1;

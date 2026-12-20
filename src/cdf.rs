@@ -13994,9 +13994,8 @@ pub fn dequantize_step1(
     dequant
 }
 
-/// r481 — [`dequantize_step1`] into a reused buffer; a zero level
-/// dequantizes to zero (`0 * q2 = 0`), so only the non-zero levels are
-/// evaluated.
+/// [`dequantize_step1`] into a reused buffer, with a contiguous AC pass
+/// when neither row expansion nor a quantizer matrix is required.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dequantize_step1_into(
     quant_levels: &[i32],
@@ -14016,41 +14015,40 @@ pub(crate) fn dequantize_step1_into(
     let dq_shift = dequant_denom(tx_size).trailing_zeros();
     let clip_min: i64 = -(1i64 << (7 + quant.bit_depth as u32));
     let clip_max: i64 = (1i64 << (7 + quant.bit_depth as u32)) - 1;
-    let dc_q_val = get_dc_quant(quant, plane, segment_id) as i64;
-    let ac_q_val = get_ac_quant(quant, plane, segment_id) as i64;
-
+    let dc = get_dc_quant(quant, plane, segment_id) as u32;
+    let ac = get_ac_quant(quant, plane, segment_id) as u32;
     let qm_active = quant.using_qmatrix && plane_tx_type < IDTX && seg_qm_level < 15;
-
+    let scale = |level: i32, q: u32| {
+        // §7.12.3 needs only the low 24 bits of |level| * q. Quantizers
+        // are nonnegative, so even a wrapping product preserves the sign
+        // via the input level. Divide the magnitude before restoring it.
+        let mag = (level.unsigned_abs().wrapping_mul(q) & 0xFF_FFFF) >> dq_shift;
+        let signed = if level < 0 { -i64::from(mag) } else { i64::from(mag) };
+        signed.clamp(clip_min, clip_max)
+    };
     dequant.clear();
+    if !qm_active && tw == w {
+        dequant.reserve(w * h);
+        dequant.push(scale(quant_levels[0], dc));
+        dequant.extend(quant_levels[1..tw * th].iter().map(|&level| scale(level, ac)));
+        dequant.resize(w * h, 0);
+        return;
+    }
+    // The scan grid has a compact stride; the inverse transform expects
+    // a full rectangle, zero outside its top-left 32 × 32 samples.
     dequant.resize(w * h, 0);
     for i in 0..th {
         for j in 0..tw {
-            if quant_levels[i * tw + j] == 0 {
+            let level = quant_levels[i * tw + j];
+            if level == 0 {
                 continue;
             }
-            let q = if i == 0 && j == 0 { dc_q_val } else { ac_q_val };
-            // §7.12.3 step 1b: `q2 = q` on the no-QM arm; the
-            // QM-active arm reads §9.5.3 Quantizer_Matrix.
-            let q2 = if qm_active {
-                let qm = crate::qmatrix::qmatrix_value(seg_qm_level, plane, tx_size, i, j) as i64;
-                // Round2( q * qm, 5 ) per §3 p.13: (x + (1<<4)) >> 5.
-                (q * qm + 16) >> 5
-            } else {
-                q
-            };
-            // §7.12.3 step 1c: `dq = Quant[ i * tw + j ] * q2` — the
-            // Quant array uses the COMPACT `tw`-stride layout (the §9.2
-            // scan tables for 64-dim transforms address a `Min(32, w) ×
-            // Min(32, h)` grid), while `Dequant[ i ][ j ]` is the full
-            // `w × h` array the §7.13.3 inverse transform consumes
-            // (cells past 32 stay zero per its i/j < 32 gate).
-            let dq = (quant_levels[i * tw + j] as i64) * q2;
-            // `sign * ( ( |dq| & 0xFFFFFF ) / dqDenom )`: the divisor
-            // is 1, 2 or 4 and the dividend non-negative, so the
-            // truncating division is a right shift of the magnitude.
-            let magnitude = ((dq.unsigned_abs() & 0xFF_FFFF) as i64) >> dq_shift;
-            let dq2 = if dq < 0 { -magnitude } else { magnitude };
-            dequant[i * w + j] = dq2.clamp(clip_min, clip_max);
+            let mut q = if i == 0 && j == 0 { dc } else { ac };
+            if qm_active {
+                let qm = crate::qmatrix::qmatrix_value(seg_qm_level, plane, tx_size, i, j);
+                q = (q * u32::from(qm) + 16) >> 5;
+            }
+            dequant[i * w + j] = scale(level, q);
         }
     }
 }
@@ -32613,82 +32611,71 @@ impl PartitionWalker {
         let bwl = TX_WIDTH_LOG2[adj];
         let stride = (1usize << bwl) + LEVELS_PAD;
         let levels_len = (TX_HEIGHT[adj] + LEVELS_PAD) * stride;
-        if self.coeff_levels.len() < levels_len {
-            self.coeff_levels.resize(levels_len, 0);
-        }
-        let levels = &mut self.coeff_levels[..levels_len];
-        levels.fill(0);
-        if eob > 0 {
-            let mut c: i32 = eob as i32 - 1;
-            while c >= 0 {
-                let pos = scan[c as usize] as usize;
-                let row = pos >> bwl;
-                let lpos = row * stride + (pos - (row << bwl));
-                // §8.3.2 ctx derivations — see [`get_coeff_base_ctx`] /
-                // [`get_coeff_base_eob_ctx`].
-                let is_eob = c == (eob as i32 - 1);
-                let mut level: u32;
-                if is_eob {
-                    // §8.3.2 `coeff_base_eob`: ctx via
-                    // [`get_coeff_base_eob_ctx`] (which folds in
-                    // SIG_COEF_CONTEXTS_EOB - SIG_COEF_CONTEXTS).
-                    let ctx = get_coeff_base_eob_ctx(quant, tx_size, tx_class, pos, c as usize);
-                    let cdf = cdfs
-                        .coeff_base_eob_row(tx_sz_ctx, ptype, ctx)
-                        .ok_or(crate::Error::PartitionWalkOutOfRange)?;
-                    // §5.11.39 line 60: `level = coeff_base_eob + 1`
-                    // (the §9.4 alphabet is 3 values: 0, 1, 2 → levels
-                    // 1, 2, 3).
-                    let sym = decoder.read_symbol_sized(cdf)?;
-                    debug_assert!(sym <= 2, "S() over Default_Coeff_Base_Eob_Cdf yields 0..=2");
-                    level = sym + 1;
+        // The syntax pass recorded every base and range symbol in order.
+        // Replaying those symbols never reads or adapts a CDF, so it
+        // needs neither the neighbour levels nor their position contexts.
+        let replay = decoder.replaying();
+        let levels = if replay {
+            &mut [][..]
+        } else {
+            if self.coeff_levels.len() < levels_len {
+                self.coeff_levels.resize(levels_len, 0);
+            }
+            let levels = &mut self.coeff_levels[..levels_len];
+            levels.fill(0);
+            levels
+        };
+        for (c, &position) in scan[..eob as usize].iter().enumerate().rev() {
+            let pos = position as usize;
+            let lpos = pos + (pos >> bwl) * LEVELS_PAD;
+            let is_eob = c + 1 == eob as usize;
+            let mut level = if replay {
+                decoder.tape_next()? + u32::from(is_eob)
+            } else if is_eob {
+                // §5.11.39: the EOB symbol codes levels 1 through 3.
+                let ctx = get_coeff_base_eob_ctx(quant, tx_size, tx_class, pos, c);
+                let cdf = cdfs
+                    .coeff_base_eob_row(tx_sz_ctx, ptype, ctx)
+                    .ok_or(crate::Error::PartitionWalkOutOfRange)?;
+                let sym = decoder.read_symbol_sized(cdf)?;
+                debug_assert!(sym <= 2);
+                sym + 1
+            } else {
+                let ctx = coeff_base_ctx_from_levels(
+                    levels, stride, lpos, tx_size, tx_class, pos, bwl,
+                );
+                let cdf = cdfs
+                    .coeff_base_row(tx_sz_ctx, ptype, ctx)
+                    .ok_or(crate::Error::PartitionWalkOutOfRange)?;
+                decoder.read_symbol_sized(cdf)?
+            };
+            if level as usize > NUM_BASE_LEVELS {
+                // All extensions of the same coefficient use the same
+                // neighbours and adapt the same CDF row in sequence.
+                let mut br_cdf = if replay {
+                    None
                 } else {
-                    // §8.3.2 `coeff_base`: ctx via
-                    // [`get_coeff_base_ctx`] with `is_eob = false`.
-                    let ctx = coeff_base_ctx_from_levels(
-                        levels, stride, lpos, tx_size, tx_class, pos, bwl,
-                    );
-                    let cdf = cdfs
-                        .coeff_base_row(tx_sz_ctx, ptype, ctx)
-                        .ok_or(crate::Error::PartitionWalkOutOfRange)?;
-                    // §5.11.39 line 63: `level = coeff_base` (the §9.4
-                    // alphabet is 4 values: 0, 1, 2, 3 → levels 0, 1, 2, 3).
-                    let sym = decoder.read_symbol_sized(cdf)?;
-                    debug_assert!(sym <= 3, "S() over Default_Coeff_Base_Cdf yields 0..=3");
-                    level = sym;
-                }
-                // §5.11.39 lines 65-70: `coeff_br` chain when `level >
-                // NUM_BASE_LEVELS`. Iterations capped at COEFF_BASE_RANGE
-                // / ( BR_CDF_SIZE - 1 ) = 12 / 3 = 4. Each `coeff_br`
-                // S() returns 0..=BR_CDF_SIZE-1 = 0..=3; the chain
-                // terminates the first time the value is strictly less
-                // than BR_CDF_SIZE - 1 = 3.
-                if level as usize > NUM_BASE_LEVELS {
-                    let br_iters = COEFF_BASE_RANGE / (BR_CDF_SIZE - 1);
-                    // The neighbours `get_br_ctx` reads do not change
-                    // across the `coeff_br` reads of one position.
-                    let br_ctx = br_ctx_from_levels(levels, stride, lpos, tx_class, pos, bwl);
-                    for _ in 0..br_iters {
-                        let ctx = br_ctx;
-                        let cdf = cdfs
-                            .coeff_br_row(tx_sz_ctx, ptype, ctx)
-                            .ok_or(crate::Error::PartitionWalkOutOfRange)?;
-                        let coeff_br = decoder.read_symbol_sized(cdf)?;
-                        debug_assert!(
-                            (coeff_br as usize) < BR_CDF_SIZE,
-                            "S() over Default_Coeff_Br_Cdf yields 0..BR_CDF_SIZE"
-                        );
-                        level += coeff_br;
-                        if (coeff_br as usize) < BR_CDF_SIZE - 1 {
-                            break;
-                        }
+                    let ctx = br_ctx_from_levels(levels, stride, lpos, tx_class, pos, bwl);
+                    Some(
+                        cdfs.coeff_br_row(tx_sz_ctx, ptype, ctx)
+                            .ok_or(crate::Error::PartitionWalkOutOfRange)?,
+                    )
+                };
+                for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
+                    let coeff_br = match &mut br_cdf {
+                        Some(cdf) => decoder.read_symbol_sized(cdf)?,
+                        None => decoder.tape_next()?,
+                    };
+                    debug_assert!((coeff_br as usize) < BR_CDF_SIZE);
+                    level += coeff_br;
+                    if (coeff_br as usize) < BR_CDF_SIZE - 1 {
+                        break;
                     }
                 }
-                // §5.11.39 line 71: `Quant[ pos ] = level` (magnitude
-                // only; the sign-apply runs in the forward-scan loop).
-                quant[pos] = level as i32;
+            }
+            quant[pos] = level as i32;
+            if !replay {
                 levels[lpos] = level.min(15) as u8;
-                c -= 1;
             }
         }
 
@@ -63850,6 +63837,42 @@ mod tests {
                         let sign = if dq < 0 { -1 } else { 1 };
                         let want = (sign * ((dq.abs() & 0xFF_FFFF) / denom)).clamp(-32768, 32767);
                         assert_eq!(dequant[i * w + j], want, "tx={tx} q={base_q_idx} ({i},{j})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn dequantize_step1_wide_products_match_signed_reference() {
+        let values = [i32::MIN, 0, 1, -19, 524_287, -1_048_575, i32::MAX];
+        let mut output = Vec::new();
+        for depth in [8, 10, 12] {
+            let mut q = QuantizerParams::neutral(242, depth);
+            q.using_qmatrix = true;
+            let limit = 1i64 << (7 + depth);
+            for tx in [TX_64X16, TX_4X4, TX_16X64, TX_32X32, TX_64X64] {
+                let (w, h) = (TX_WIDTH[tx], TX_HEIGHT[tx]);
+                let tw = w.min(32);
+                let levels: Vec<_> = (0..tw * h.min(32)).map(|i| values[i % values.len()]).collect();
+                for qm in [15, 1] {
+                    dequantize_step1_into(&levels, tx, 1, 0, DCT_DCT, qm, &q, &mut output);
+                    assert_eq!(output.len(), w * h);
+                    for (i, &actual) in output.iter().enumerate() {
+                        let (y, x) = (i / w, i % w);
+                        if x >= 32 || y >= 32 {
+                            assert_eq!(actual, 0);
+                            continue;
+                        }
+                        let mut mul = i64::from(if i == 0 { get_dc_quant(&q, 1, 0) } else { get_ac_quant(&q, 1, 0) });
+                        if qm < 15 {
+                            let weight = crate::qmatrix::qmatrix_value(qm, 1, tx, y, x);
+                            mul = (mul * i64::from(weight) + 16) >> 5;
+                        }
+                        let dq = i64::from(levels[y * tw + x]) * mul;
+                        let reference = dq.signum() * (dq.abs() & 0xFF_FFFF) / dequant_denom(tx);
+                        assert_eq!(actual, reference.clamp(-limit, limit - 1));
                     }
                 }
             }
