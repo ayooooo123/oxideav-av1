@@ -7,7 +7,7 @@
 use oxideav_av1::ivf::IvfReader;
 use oxideav_av1::registry::{CODEC_ID_STR, make_decoder};
 use oxideav_core::{
-    CodecId, CodecParameters, Decoder, Error, ExecutionContext, Frame, Packet, PixelFormat,
+    CodecId, CodecParameters, DecodedFrame, Decoder, Error, ExecutionContext, Frame, Packet, PixelFormat,
     TimeBase,
 };
 
@@ -173,6 +173,75 @@ fn deterministic_frame_thread_stress_matches_every_serial_picture() {
 }
 
 #[test]
+fn completed_pictures_survive_slot_reuse_reset_and_decoder_drop() {
+    let inputs = corpus();
+    for name in [
+        "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF",
+        "R427_SELF_GOP_64X64_Q60_10BIT_420_IVF",
+        "FILM_GRAIN_GOP_176X144_IVF",
+        "SHOW_EXISTING_FRAME_IVF",
+    ] {
+        let (_, ivf) = inputs.iter().find(|(n, _)| n == name).unwrap();
+        let reference = decode(ivf, &ExecutionContext::serial(), true).unwrap();
+        for threads in [1, 4] {
+            let mut dec = make_decoder(&CodecParameters::video(CodecId::new(CODEC_ID_STR))).unwrap();
+            dec.set_execution_context(&ExecutionContext::with_threads(threads));
+            for packet in packets(ivf, true) {
+                dec.send_packet(&packet).unwrap();
+            }
+            dec.flush().unwrap();
+            let mut frames = Vec::new();
+            loop {
+                match dec.receive_decoded() {
+                    Ok(DecodedFrame::Owned(Frame::StreamParams(_))) => continue,
+                    Ok(frame) => frames.push((frame, dec.output_video_dimensions(), dec.output_pixel_format())),
+                    Err(Error::Eof) => break,
+                    _ => panic!("failed to drain {name}"),
+                }
+            }
+            dec.reset().unwrap();
+            drop(dec);
+            assert_eq!(frames.len(), reference.len());
+            let mut shared = false;
+            for ((frame, dims, format), expected) in frames.into_iter().zip(&reference) {
+                assert_eq!((dims, format), (expected.dimensions, expected.format));
+                match frame {
+                    DecodedFrame::Picture(picture) => {
+                        shared = true;
+                        assert_eq!(picture.pts(), expected.pts);
+                        assert_eq!(picture.plane_count(), expected.planes.len());
+                        let mut bytes = 0;
+                        for (plane, (stride, data)) in expected.planes.iter().enumerate() {
+                            bytes += data.len();
+                            assert_eq!(picture.rows(plane) * stride, data.len());
+                            for (row, pixels) in data.chunks_exact(*stride).enumerate() {
+                                assert_eq!(picture.row(plane, row), Some(pixels), "{name}");
+                            }
+                            assert!(picture.row(plane, picture.rows(plane)).is_none());
+                        }
+                        assert!(picture.retained_bytes() >= bytes);
+                        assert_eq!(picture.rows(picture.plane_count()), 0);
+                        assert!(picture.row(picture.plane_count(), 0).is_none());
+                    }
+                    DecodedFrame::Owned(Frame::Video(video)) => {
+                        assert_eq!(video.pts, expected.pts);
+                        assert_eq!(video.planes.len(), expected.planes.len());
+                        for (p, (stride, data)) in video.planes.iter().zip(&expected.planes) {
+                            assert_eq!(p.stride, *stride);
+                            assert_eq!(&p.data, data);
+                        }
+                    }
+                    _ => panic!("non-video frame in {name}"),
+                }
+            }
+            if !name.contains("GRAIN") && cfg!(target_endian = "little") {
+                assert!(shared, "no reference-backed output in {name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn discarded_preroll_preserves_every_retained_picture_and_its_timestamp() {
     let fixtures = corpus();
     for name in [
@@ -211,6 +280,80 @@ fn discarded_preroll_preserves_every_retained_picture_and_its_timestamp() {
 }
 
 #[test]
+fn timed_discard_preserves_output_order_without_emitting_preroll_pixels() {
+    let inputs = corpus();
+    for name in [
+        "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF",
+        "R427_SELF_GOP_64X64_Q60_10BIT_420_IVF",
+        "FILM_GRAIN_GOP_176X144_IVF",
+        "SHOW_EXISTING_FRAME_IVF",
+    ] {
+        let (_, ivf) = inputs.iter().find(|(n, _)| n == name).unwrap();
+        let reference = decode(ivf, &ExecutionContext::serial(), true).unwrap();
+        for threads in [1, 4] {
+            let mut params = CodecParameters::video(CODEC_ID_STR.into());
+            params.options.insert("preroll_events", "true");
+            let mut dec = make_decoder(&params).unwrap();
+            dec.set_execution_context(&ExecutionContext::with_threads(threads));
+            let mut input = packets(ivf, true);
+            for (i, packet) in input.iter_mut().enumerate() {
+                packet.flags.discard = i % 2 == 0;
+                dec.send_packet(packet).unwrap();
+            }
+            dec.flush().unwrap();
+            for picture in &reference {
+                let discarded = input.iter().find(|p| p.pts == picture.pts).unwrap().flags.discard;
+                let next = loop {
+                    match dec.receive_decoded().unwrap() {
+                        DecodedFrame::Owned(Frame::StreamParams(_)) => continue,
+                        output => break output,
+                    }
+                };
+                let frame = match next {
+                    DecodedFrame::Owned(Frame::PrerollComplete { pts }) => {
+                        assert!(discarded);
+                        assert_eq!(Some(pts), picture.pts);
+                        continue;
+                    }
+                    DecodedFrame::Owned(Frame::Video(frame)) => frame,
+                    DecodedFrame::Picture(frame) => frame.to_video_frame(),
+                    _ => panic!("unexpected non-video output"),
+                };
+                assert!(!discarded);
+                assert_eq!(frame.pts, picture.pts);
+                assert_eq!(frame.planes.len(), picture.planes.len());
+                for (i, plane) in frame.planes.iter().enumerate() {
+                    assert_eq!(plane.stride, picture.planes[i].0);
+                    assert_eq!(plane.data, picture.planes[i].1, "{name} plane {i}");
+                }
+            }
+            assert!(matches!(dec.receive_decoded(), Err(Error::Eof)));
+            dec.reset().unwrap();
+            dec.send_packet(&input[0]).unwrap();
+            dec.reset().unwrap();
+            assert!(matches!(dec.receive_decoded(), Err(Error::NeedMore)));
+        }
+    }
+}
+
+#[test]
+fn timed_discard_does_not_replace_the_next_picture_in_an_arena() {
+    let (_, ivf) = corpus().into_iter().find(|(n, _)| n == "TINY_I_ONLY_16X16_IVF").unwrap();
+    let mut params = CodecParameters::video(CODEC_ID_STR.into());
+    params.options.insert("preroll_events", "true");
+    let mut dec = make_decoder(&params).unwrap();
+    let mut packet = packets(&ivf, false).pop().unwrap();
+    packet.flags.discard = true;
+    dec.send_packet(&packet).unwrap();
+    packet.pts = Some(200);
+    packet.flags.discard = false;
+    dec.send_packet(&packet).unwrap();
+    let output = dec.receive_arena_frame().unwrap();
+    assert_eq!(output.header().height, 16);
+    assert!(matches!(dec.receive_arena_frame(), Err(Error::NeedMore)));
+}
+
+#[test]
 fn discarding_a_whole_key_packet_still_allows_show_existing() {
     let (_, ivf) = corpus()
         .into_iter()
@@ -236,6 +379,32 @@ fn discarding_a_whole_key_packet_still_allows_show_existing() {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pts, replay.pts);
         assert_eq!(out[0].planes, reference[0].planes);
+    }
+}
+
+#[test]
+fn first_key_needs_no_following_packet_on_open_or_reset() {
+    let (_, ivf) = corpus()
+        .into_iter()
+        .find(|(name, _)| name == "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF")
+        .unwrap();
+    let reference = decode(&ivf, &ExecutionContext::serial(), true).unwrap();
+    let input = packets(&ivf, true);
+    let mut dec = make_decoder(&CodecParameters::video(CODEC_ID_STR.into())).unwrap();
+    dec.set_execution_context(&ExecutionContext::with_threads(4));
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        dec.send_packet(&input[0]).unwrap();
+        drain(dec.as_mut(), &mut out).unwrap();
+        assert_eq!(out, reference[..1]);
+        for packet in &input[1..] {
+            dec.send_packet(packet).unwrap();
+            drain(dec.as_mut(), &mut out).unwrap();
+        }
+        dec.flush().unwrap();
+        drain(dec.as_mut(), &mut out).unwrap();
+        assert_eq!(out, reference);
+        dec.reset().unwrap();
     }
 }
 

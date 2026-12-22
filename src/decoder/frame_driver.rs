@@ -136,6 +136,47 @@ pub struct SpecFrame {
     pub bit_depth: u8,
 }
 
+/// A shown picture with no grain can use the completed §7.20 store
+/// directly. The public spec API still returns its own packed bytes.
+#[derive(Debug)]
+pub(crate) enum DisplayFrame {
+    Packed(SpecFrame),
+    Stored(Arc<RefPlanes>, u8),
+}
+
+impl DisplayFrame {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Packed(f) => f.plane_dims.first().copied().unwrap_or((f.width, f.height)),
+            Self::Stored(store, _) => store.dims()[0],
+        }
+    }
+
+    fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Packed(f) => f.bit_depth,
+            Self::Stored(_, depth) => *depth,
+        }
+    }
+
+    pub(crate) fn packed(self) -> SpecFrame {
+        let (store, bit_depth) = match self {
+            Self::Packed(frame) => return frame,
+            Self::Stored(store, depth) => (store, depth),
+        };
+        let (width, height) = store.dims()[0];
+        let max = ((1u32 << bit_depth) - 1) as u16;
+        let planes = (0..store.dims().len())
+            .map(|i| match store.full(i).expect("completed display planes") {
+                RefSamples::U8(s) => s.to_vec(),
+                RefSamples::U16(s) if bit_depth == 8 => s.iter().map(|&v| v.min(255) as u8).collect(),
+                RefSamples::U16(s) => le_bytes(s.iter().map(|&v| v.min(max)), s.len()),
+            })
+            .collect();
+        SpecFrame { width, height, planes, plane_dims: store.dims().to_vec(), bit_depth }
+    }
+}
+
 /// §7.20 per-slot reference store — the decoded frame a later inter
 /// frame motion-compensates against, plus the per-mi grids the §7.9
 /// temporal projection and the §7.21 `show_existing_frame` output
@@ -577,16 +618,16 @@ pub struct PendingSpecFrame(PendingState, (u32, u32));
 
 #[derive(Debug)]
 enum PendingState {
-    Done(Result<SpecFrame, Error>),
-    Running(std::thread::JoinHandle<Result<SpecFrame, Error>>),
+    Done(Result<DisplayFrame, Error>),
+    Running(std::thread::JoinHandle<Result<DisplayFrame, Error>>),
     /// A §7.21 `show_existing_frame` output of a slot still decoding
     /// (the flag is the session's film-grain opt-out).
     Existing(Arc<SlotCell>, Box<SequenceHeader>, bool),
 }
 
 impl PendingSpecFrame {
-    fn ready(frame: SpecFrame) -> Self {
-        let size = (frame.width, frame.height);
+    fn ready(frame: DisplayFrame) -> Self {
+        let size = frame.dimensions();
         Self(PendingState::Done(Ok(frame)), size)
     }
 
@@ -629,13 +670,51 @@ impl PendingSpecFrame {
     /// ## Errors
     ///
     /// Every error the frame's decode can raise.
-    pub fn into_frame(mut self) -> Result<SpecFrame, Error> {
+    pub fn into_frame(self) -> Result<SpecFrame, Error> {
+        self.into_display().map(DisplayFrame::packed)
+    }
+
+    pub(crate) fn into_display(mut self) -> Result<DisplayFrame, Error> {
         self.resolve();
         match self.0 {
             PendingState::Done(r) => r,
             _ => unreachable!(),
         }
     }
+}
+
+/// A timed discard must occupy the same place in display order as the
+/// corresponding picture. It owns no output planes or film-grain copy.
+pub(crate) struct PendingPreroll(Completion);
+
+enum Completion {
+    Ready,
+    Running(std::thread::JoinHandle<Result<(), Error>>),
+    Existing(Arc<SlotCell>),
+}
+
+impl PendingPreroll {
+    pub(crate) fn is_ready(&self) -> bool {
+        match &self.0 {
+            Completion::Ready => true,
+            Completion::Running(worker) => worker.is_finished(),
+            Completion::Existing(slot) => slot.is_complete(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Error> {
+        match self.0 {
+            Completion::Ready => Ok(()),
+            Completion::Running(worker) => worker.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            Completion::Existing(slot) => slot.wait()?.planes.wait_complete(),
+        }
+    }
+}
+
+pub(crate) enum Delivery<'a> {
+    Pictures(&'a mut Vec<PendingSpecFrame>),
+    Discard,
+    Preroll(&'a mut Vec<PendingPreroll>),
 }
 
 /// Decode one frame whose tiles are all in: on a worker thread when the
@@ -647,16 +726,19 @@ fn decode_or_defer(
     mut fh: FrameHeader,
     tiles: Vec<TilePayload>,
     refs: &mut SessionRefs,
-    out: &mut Vec<PendingSpecFrame>,
+    out: &mut Delivery<'_>,
     stages: &mut DecodeStageTimings,
     threads: usize,
     jobs: Option<&mut FrameJobs>,
-    discard: bool,
 ) -> Result<(), Error> {
-    if discard {
+    let shown = fh.show_frame;
+    if !matches!(out, Delivery::Pictures(_)) {
         // The header and tile framing are complete. Only §7.20 slots
         // survive a coded frame, so a leaf needs no reconstruction.
         if fh.refresh_frame_flags == 0 {
+            if shown && let Delivery::Preroll(queue) = out {
+                queue.push(PendingPreroll(Completion::Ready));
+            }
             return Ok(());
         }
         // Keep the reference and all saved state, not the display copy.
@@ -672,8 +754,14 @@ fn decode_or_defer(
     // persistent worker pool via tile-parallel decode + parallel in-loop
     // filtering in a single pass, avoiding ParseOnly double-parsing, OS
     // thread-spawn churn, pyramid condvar stalls, and multi-frame RAM bloat.
-    let use_frame_parallel =
-        threads > 1 && recon_limit > 1 && (tiles.len() < 4 || fh.allow_intrabc);
+    // On open or reset there is no earlier picture to overlap. Decode a
+    // visible intra picture once, using the full tile/filter budget. It is
+    // ready to present without asking the source for a second packet.
+    let cold_intra = fh.frame_is_intra && fh.show_frame && refs.slots.iter().all(Option::is_none);
+    let use_frame_parallel = threads > 1
+        && recon_limit > 1
+        && (tiles.len() < 4 || fh.allow_intrabc)
+        && !cold_intra;
     if let Some(jobs) = jobs.filter(|_| use_frame_parallel) {
         let mut guard = jobs.admit(window_limit)?;
         // What the frame reads, as it stands before the frame's own
@@ -694,7 +782,6 @@ fn decode_or_defer(
             store_header_info(refs, &fh, cell)?;
         }
         guard.cell = cell.clone();
-        let shown = fh.show_frame;
         let size = fh
             .frame_size
             .as_ref()
@@ -703,7 +790,7 @@ fn decode_or_defer(
         let parsing = Arc::clone(&jobs.parsing);
         let running = Arc::clone(&jobs.running);
         let cancelled = Arc::clone(&jobs.cancelled);
-        let job = move || -> Result<SpecFrame, Error> {
+        let job = move || -> Result<DisplayFrame, Error> {
             let mut guard = guard;
             let resolved = reads.resolve(mask);
             drop(reads);
@@ -846,16 +933,20 @@ fn decode_or_defer(
             frame
         };
         let builder = std::thread::Builder::new().name("av1-frame".into());
-        if shown {
+        if shown && let Delivery::Pictures(queue) = out {
             let handle = builder
                 .spawn(job)
                 .map_err(|_| Error::PartitionWalkOutOfRange)?;
-            out.push(PendingSpecFrame(PendingState::Running(handle), size));
+            queue.push(PendingSpecFrame(PendingState::Running(handle), size));
         } else {
             let handle = builder
                 .spawn(move || job().map(drop))
                 .map_err(|_| Error::PartitionWalkOutOfRange)?;
-            jobs.hidden.push(handle);
+            if shown && let Delivery::Preroll(queue) = out {
+                queue.push(PendingPreroll(Completion::Running(handle)));
+            } else {
+                jobs.hidden.push(handle);
+            }
         }
         return Ok(());
     }
@@ -871,8 +962,12 @@ fn decode_or_defer(
     )?;
     drop(snapshot);
     let frame = reference_frame_update(refs, &fh, decoded)?;
-    if fh.show_frame {
-        out.push(PendingSpecFrame::ready(frame));
+    if shown {
+        match out {
+            Delivery::Pictures(queue) => queue.push(PendingSpecFrame::ready(frame)),
+            Delivery::Preroll(queue) => queue.push(PendingPreroll(Completion::Ready)),
+            Delivery::Discard => {}
+        }
     }
     Ok(())
 }
@@ -911,7 +1006,7 @@ struct FrameMeta {
 struct DecodedFrameInternal {
     /// The §7.18 output frame (post-film-grain; empty planes after a
     /// syntax-only walk).
-    frame: SpecFrame,
+    frame: DisplayFrame,
     /// The §7.20 store planes (pre-grain, cropped, `u16`); `None` when
     /// the frame stores none (`reduced_still_picture_header`, a
     /// syntax-only walk).
@@ -1004,7 +1099,7 @@ pub fn decode_frame_spec(
     // The historical intra-only entry: no cross-frame reference state,
     // so inter frames are rejected inside the full driver.
     let mut stages = DecodeStageTimings::default();
-    Ok(decode_frame_spec_full(seq, fh, tile_group_body, None, &mut stages, 1)?.frame)
+    Ok(decode_frame_spec_full(seq, fh, tile_group_body, None, &mut stages, 1)?.frame.packed())
 }
 
 /// Parse one §5.11.1 tile-group OBU body against the frame's
@@ -1786,13 +1881,13 @@ fn decode_frame_spec_tiles(
         }
         let effective_grain = effective_grain_params(fh, refs);
         return Ok(DecodedFrameInternal {
-            frame: SpecFrame {
+            frame: DisplayFrame::Packed(SpecFrame {
                 width: fs.upscaled_width,
                 height: fs.frame_height,
                 planes: Vec::new(),
                 plane_dims: Vec::new(),
                 bit_depth: cc.bit_depth,
-            },
+            }),
             ref_planes: None,
             meta: Some(FrameMeta {
                 mf_mvs,
@@ -2129,13 +2224,13 @@ fn decode_frame_spec_tiles(
     };
     if parse_only {
         return Ok(DecodedFrameInternal {
-            frame: SpecFrame {
+            frame: DisplayFrame::Packed(SpecFrame {
                 width: fs.upscaled_width,
                 height: fs.frame_height,
                 planes: Vec::new(),
                 plane_dims: Vec::new(),
                 bit_depth: cc.bit_depth,
-            },
+            }),
             ref_planes: None,
             meta,
             mfmvs: Some(mfmvs),
@@ -2164,10 +2259,8 @@ fn decode_frame_spec_tiles(
     }
     let inloop_done = pipelined_planes.is_some();
 
-    // When `InLoopPipeline` already stored the cropped final planes into
-    // `RefPlanes`, drop the walker before narrowing (freeing `CurrFrame`
-    // and all per-mi grids immediately) and skip output narrowing on
-    // hidden frames.
+    // The pipeline finished all cropped planes before publishing them
+    // for display. Only grain synthesis needs a separate writable copy.
     let skip_grain_early = refs.is_some_and(|r| r.skip_grain);
     if let Some(ref rp) = pipelined_planes
         && (!fh.show_frame
@@ -2175,36 +2268,8 @@ fn decode_frame_spec_tiles(
             || !effective_grain.as_ref().is_some_and(|g| g.apply_grain))
     {
         drop(walker);
-        let plane_dims = rp.dims().to_vec();
-        let planes = if !fh.show_frame {
-            Vec::new()
-        } else {
-            let t_out = StageClock::now();
-            let max_val: u16 = ((1u32 << cc.bit_depth) - 1) as u16;
-            let num_planes = cc.num_planes as usize;
-            let mut out = Vec::with_capacity(num_planes);
-            for plane in 0..num_planes {
-                match rp.readable(plane) {
-                    RefSamples::U8(s) => out.push(s.to_vec()),
-                    RefSamples::U16(s) if cc.bit_depth == 8 => {
-                        out.push(s.iter().map(|&v| v.min(255) as u8).collect());
-                    }
-                    RefSamples::U16(s) => {
-                        out.push(le_bytes(s.iter().map(|&v| v.min(max_val)), s.len()));
-                    }
-                }
-            }
-            stages.output += t_out.elapsed();
-            out
-        };
         return Ok(DecodedFrameInternal {
-            frame: SpecFrame {
-                width: fs.upscaled_width,
-                height: fs.frame_height,
-                planes,
-                plane_dims,
-                bit_depth: cc.bit_depth,
-            },
+            frame: DisplayFrame::Stored(Arc::clone(rp), cc.bit_depth),
             ref_planes: pipelined_planes,
             meta,
             mfmvs: None,
@@ -2633,6 +2698,8 @@ fn decode_frame_spec_tiles(
     };
     // Progressive readers need the writer's published allocation. Otherwise
     // the store can take ownership of the filtered planes after output.
+    let share_display = store_planes && fh.show_frame
+        && (skip_grain_early || !effective_grain.as_ref().is_some_and(|fg| fg.apply_grain));
     let mut stored = RefPlanesBuilder::new(cc.bit_depth == 8);
     let mut store = |plane: usize, buf: Cow<'_, [u16]>| {
         if !store_planes {
@@ -2651,9 +2718,8 @@ fn decode_frame_spec_tiles(
     // r489 — the session's opt-out: the frame is output as stored
     // (the §7.20 store and the saved grain state are unaffected, so the
     // decode of every later frame is the same either way).
-    let skip_grain = refs.is_some_and(|r| r.skip_grain);
     let planes: Vec<Vec<u8>> = match effective_grain.as_ref() {
-        Some(fg) if fg.apply_grain && !skip_grain => {
+        Some(fg) if fg.apply_grain && !skip_grain_early => {
             // Grain needs every plane at once (chroma scaling reads
             // luma): store first, synthesise, then narrow.
             for (plane, b) in plane_bufs.iter().enumerate() {
@@ -2689,15 +2755,15 @@ fn decode_frame_spec_tiles(
             }
         }
         _ => {
-            // Hidden frames need only the reference, never a display copy.
             let t_out = StageClock::now();
-            let mut planes: Vec<Vec<u8>> = if fh.show_frame {
+            let pack = fh.show_frame && !share_display;
+            let mut planes: Vec<Vec<u8>> = if pack {
                 Vec::with_capacity(num_planes)
             } else {
                 Vec::new()
             };
             for (plane, buf) in plane_bufs.into_iter().enumerate() {
-                if fh.show_frame {
+                if pack {
                     planes.push(narrow(&buf));
                 }
                 store(plane, Cow::Owned(buf));
@@ -2719,16 +2785,20 @@ fn decode_frame_spec_tiles(
         None => None,
     };
 
-    Ok(DecodedFrameInternal {
-        frame: SpecFrame {
-            // Post-§7.16 the surfaced luma width is `UpscaledWidth`
-            // (`== FrameWidth` when superres is off).
+    let frame = if share_display {
+        let store = ref_planes.as_ref().ok_or(Error::PartitionWalkOutOfRange)?;
+        DisplayFrame::Stored(Arc::clone(store), cc.bit_depth)
+    } else {
+        DisplayFrame::Packed(SpecFrame {
             width: fs.upscaled_width,
             height: fs.frame_height,
             planes,
             plane_dims,
             bit_depth: cc.bit_depth,
-        },
+        })
+    };
+    Ok(DecodedFrameInternal {
+        frame,
         ref_planes,
         meta,
         mfmvs: None,
@@ -3132,16 +3202,21 @@ impl SpecDecodeSession {
             payload,
             &mut self.seq,
             &mut self.refs,
-            &mut out,
+            &mut Delivery::Pictures(&mut out),
             self.chosen_op,
             &mut self.op_idc,
             self.max_picture_size,
             &mut self.stages,
             self.threads,
             None,
-            false,
         )?;
-        out.into_iter().map(PendingSpecFrame::into_frame).collect()
+        out.into_iter().map(|pending| {
+            let frame = pending.into_display()?;
+            let start = StageClock::now();
+            let packed = frame.packed();
+            self.stages.output += start.elapsed();
+            Ok(packed)
+        }).collect()
     }
 
     /// [`Self::decode_temporal_unit`] that, under a worker budget
@@ -3167,7 +3242,9 @@ impl SpecDecodeSession {
         &mut self,
         payload: &[u8],
     ) -> Result<Vec<PendingSpecFrame>, Error> {
-        self.decode_packet(payload, false)
+        let mut out = Vec::new();
+        self.decode_packet(payload, Delivery::Pictures(&mut out))?;
+        Ok(out)
     }
 
     /// The registry may discard a packet's display pictures during seek
@@ -3175,9 +3252,8 @@ impl SpecDecodeSession {
     pub(crate) fn decode_packet(
         &mut self,
         payload: &[u8],
-        discard: bool,
-    ) -> Result<Vec<PendingSpecFrame>, Error> {
-        let mut out = Vec::new();
+        mut out: Delivery<'_>,
+    ) -> Result<(), Error> {
         self.stages = DecodeStageTimings::default();
         decode_temporal_unit_spec(
             payload,
@@ -3190,9 +3266,7 @@ impl SpecDecodeSession {
             &mut self.stages,
             self.threads,
             Some(&mut self.jobs),
-            discard,
-        )?;
-        Ok(out)
+        )
     }
 
     /// r475 — wall time per decode stage of the last
@@ -3254,7 +3328,7 @@ fn reference_frame_update(
     refs: &mut SessionRefs,
     fh: &FrameHeader,
     decoded: DecodedFrameInternal,
-) -> Result<SpecFrame, Error> {
+) -> Result<DisplayFrame, Error> {
     if fh.refresh_frame_flags == 0 {
         return Ok(decoded.frame);
     }
@@ -3339,7 +3413,7 @@ fn saved_header_params(fh: &FrameHeader) -> ([[i32; 6]; 8], [i8; 8], [i8; 2]) {
 fn split_decoded(
     fh: &FrameHeader,
     decoded: DecodedFrameInternal,
-) -> Result<(SpecFrame, Arc<SpecRefSlot>), Error> {
+) -> Result<(DisplayFrame, Arc<SpecRefSlot>), Error> {
     let DecodedFrameInternal {
         frame,
         ref_planes,
@@ -3348,7 +3422,7 @@ fn split_decoded(
     } = decoded;
     let planes = ref_planes.unwrap_or_else(|| RefPlanes::complete(&[], Vec::new(), 0, false));
     let meta = meta.ok_or(Error::PartitionWalkOutOfRange)?;
-    let payload = slot_payload(fh, planes, meta, frame.bit_depth);
+    let payload = slot_payload(fh, planes, meta, frame.bit_depth());
     Ok((frame, payload))
 }
 
@@ -3394,78 +3468,42 @@ fn output_existing_frame(
     slot: &SpecRefSlot,
     seq: &SequenceHeader,
     skip_grain: bool,
-) -> Result<SpecFrame, Error> {
+) -> Result<DisplayFrame, Error> {
     slot.planes.wait_complete()?;
     let dims = slot.planes.dims();
-    let stored: Vec<RefSamples<'_>> = (0..dims.len())
-        .map(|p| slot.planes.full(p).unwrap_or(RefSamples::U16(&[])))
-        .collect();
-    // §7.18.3 on the OUTPUT copy only.
-    let mut grain_bufs: Option<Vec<Vec<u16>>> = None;
-    if seq.film_grain_params_present
-        && !skip_grain
-        && let Some(fg) = slot.grain_params.as_ref()
-        && fg.apply_grain
-    {
-        let mut bufs: Vec<Vec<u16>> = stored
-            .iter()
-            .map(|p| match p {
-                RefSamples::U8(s) => s.iter().map(|&v| u16::from(v)).collect(),
-                RefSamples::U16(s) => s.to_vec(),
-            })
-            .collect();
-        let cc = &seq.color_config;
-        let mut views: Vec<PlaneBuffer<'_, u16>> = Vec::with_capacity(bufs.len());
-        for (buf, &(pw, ph)) in bufs.iter_mut().zip(dims.iter()) {
-            views.push(PlaneBuffer {
-                rows: ph,
-                cols: pw,
-                samples: buf,
-            });
-        }
-        film_grain_synthesis(
-            fg,
-            slot.bit_depth,
-            cc.num_planes,
-            u8::from(cc.subsampling_x),
-            u8::from(cc.subsampling_y),
-            cc.matrix_coefficients,
-            &mut views,
-        );
-        grain_bufs = Some(bufs);
-    }
-    let max_val: u16 = ((1u32 << slot.bit_depth) - 1) as u16;
-    let planes: Vec<Vec<u8>> = match grain_bufs {
-        Some(bufs) => bufs
-            .into_iter()
-            .map(|p| {
-                if slot.bit_depth == 8 {
-                    p.into_iter().map(|v| v.min(255) as u8).collect()
-                } else {
-                    le_bytes(p.iter().map(|&v| v.min(max_val)), p.len())
-                }
-            })
-            .collect(),
-        None => stored
-            .iter()
-            .map(|p| match *p {
-                // A byte-per-sample store is the 8-bit output as it is.
-                RefSamples::U8(s) => s.to_vec(),
-                RefSamples::U16(s) if slot.bit_depth == 8 => {
-                    s.iter().map(|&v| v.min(255) as u8).collect()
-                }
-                RefSamples::U16(s) => le_bytes(s.iter().copied(), s.len()),
-            })
-            .collect(),
-    };
     let (w, h) = *dims.first().ok_or(Error::PartitionWalkOutOfRange)?;
-    Ok(SpecFrame {
-        width: w,
-        height: h,
-        planes,
-        plane_dims: dims.to_vec(),
-        bit_depth: slot.bit_depth,
-    })
+    let Some(fg) = slot.grain_params.as_ref()
+        .filter(|fg| seq.film_grain_params_present && !skip_grain && fg.apply_grain)
+    else {
+        return Ok(DisplayFrame::Stored(Arc::clone(&slot.planes), slot.bit_depth));
+    };
+
+    // §7.18.3 on the output copy only.
+    let mut bufs: Vec<Vec<u16>> = (0..dims.len())
+        .map(|i| match slot.planes.readable(i) {
+            RefSamples::U8(s) => s.iter().map(|&v| u16::from(v)).collect(),
+            RefSamples::U16(s) => s.to_vec(),
+        })
+        .collect();
+    let cc = &seq.color_config;
+    let mut views: Vec<PlaneBuffer<'_, u16>> = bufs.iter_mut().zip(dims)
+        .map(|(buf, &(cols, rows))| PlaneBuffer { rows, cols, samples: buf })
+        .collect();
+    film_grain_synthesis(
+        fg, slot.bit_depth, cc.num_planes, u8::from(cc.subsampling_x),
+        u8::from(cc.subsampling_y), cc.matrix_coefficients, &mut views,
+    );
+    let max_val: u16 = ((1u32 << slot.bit_depth) - 1) as u16;
+    let planes = bufs.into_iter().map(|p| {
+        if slot.bit_depth == 8 {
+            p.into_iter().map(|v| v.min(255) as u8).collect()
+        } else {
+            le_bytes(p.iter().map(|&v| v.min(max_val)), p.len())
+        }
+    }).collect();
+    Ok(DisplayFrame::Packed(SpecFrame {
+        width: w, height: h, planes, plane_dims: dims.to_vec(), bit_depth: slot.bit_depth,
+    }))
 }
 
 /// Decode one §7.5 temporal-unit body, appending every SHOWN frame to
@@ -3477,14 +3515,13 @@ fn decode_temporal_unit_spec(
     payload: &[u8],
     seq: &mut Option<SequenceHeader>,
     refs: &mut SessionRefs,
-    out: &mut Vec<PendingSpecFrame>,
+    out: &mut Delivery<'_>,
     chosen_op: u8,
     op_idc: &mut u16,
     max_picture_size: u32,
     stages: &mut DecodeStageTimings,
     threads: usize,
     mut jobs: Option<&mut FrameJobs>,
-    discard: bool,
 ) -> Result<(), Error> {
     // §5.9.1 `SeenFrameHeader` state: `Some` between a frame's
     // `OBU_FRAME_HEADER` and the tile group whose `tg_end ==
@@ -3581,21 +3618,24 @@ fn decode_temporal_unit_spec(
                         .flatten()
                         .ok_or(Error::PartitionWalkOutOfRange)?;
                     // A discarded show-existing KEY still refreshes the slots below.
-                    if !discard && jobs.is_some() && threads > 1 {
-                        out.push(PendingSpecFrame(
-                            PendingState::Existing(
-                                Arc::clone(&cell),
-                                Box::new(s.clone()),
-                                refs.skip_grain,
-                            ),
-                            (refs.info.upscaled_width[idx], refs.info.frame_height[idx]),
-                        ));
-                    } else if !discard {
-                        out.push(PendingSpecFrame::ready(output_existing_frame(
-                            &*cell.wait()?,
-                            s,
-                            refs.skip_grain,
-                        )?));
+                    match out {
+                        Delivery::Pictures(queue) if jobs.is_some() && threads > 1 => {
+                            queue.push(PendingSpecFrame(
+                                PendingState::Existing(
+                                    Arc::clone(&cell),
+                                    Box::new(s.clone()),
+                                    refs.skip_grain,
+                                ),
+                                (refs.info.upscaled_width[idx], refs.info.frame_height[idx]),
+                            ));
+                        }
+                        Delivery::Pictures(queue) => queue.push(PendingSpecFrame::ready(
+                            output_existing_frame(&*cell.wait()?, s, refs.skip_grain)?,
+                        )),
+                        Delivery::Preroll(queue) => {
+                            queue.push(PendingPreroll(Completion::Existing(Arc::clone(&cell))));
+                        }
+                        Delivery::Discard => {}
                     }
                     // §7.4 / §7.21: a shown KEY frame re-loads the
                     // stored frame state and re-stores it into every
@@ -3680,7 +3720,6 @@ fn decode_temporal_unit_spec(
                         stages,
                         threads,
                         jobs.as_deref_mut(),
-                        discard,
                     )?;
                 }
             }
@@ -3718,7 +3757,6 @@ fn decode_temporal_unit_spec(
                     stages,
                     threads,
                     jobs.as_deref_mut(),
-                    discard,
                 )?;
             }
             _ => return Err(Error::PartitionWalkOutOfRange),
