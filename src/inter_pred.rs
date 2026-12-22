@@ -969,17 +969,46 @@ fn convolve_unscaled<R: RefSample>(
     CONVOLVE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let (intermediate, edge_row) = &mut *scratch;
-        // Every intermediate row the vertical pass reads is written
-        // first, so the reused buffer needs no clearing.
+        // Phase 0 reads only rows 3 ..= h + 2.
+        let rows = if phase_y == 0 { 3..h + 3 } else { 0..h + 7 };
+        // Interior blocks can reuse the idle edge buffer for signed
+        // 16-bit intermediates when the taps and sample range permit it.
+        #[cfg(target_arch = "x86_64")]
+        if interior_x && y0 + rows.start as i32 >= 0 && y0 + rows.end as i32 <= last_y + 1 {
+            use core::any::TypeId;
+            let base = (y0 + rows.start as i32) as usize * ref_stride + x0 as usize;
+            let source = &ref_plane[base..];
+            if TypeId::of::<R>() == TypeId::of::<u8>() && inter_round0 == 3 {
+                // SAFETY: the type identity above proves this is a byte slice.
+                let bytes = unsafe { core::slice::from_raw_parts(source.as_ptr().cast(), source.len()) };
+                if simd::convolve_bytes(
+                    kx, (phase_y != 0).then_some(ky), bytes, ref_stride, w,
+                    inter_round1, &mut pred[..w * h], edge_row,
+                ) {
+                    return;
+                }
+            } else if TypeId::of::<R>() == TypeId::of::<u16>() {
+                // SAFETY: R is u16, including its size and alignment.
+                let words = unsafe { core::slice::from_raw_parts(source.as_ptr().cast(), source.len()) };
+                let dst = &mut pred[..w * h];
+                let done = if phase_x == 0 || phase_y == 0 {
+                    let vertical = phase_x == 0;
+                    let (src, k) = if vertical { (&words[3..], ky) } else { (words, kx) };
+                    simd::convolve_axis(k, src, ref_stride, w, vertical, inter_round0, inter_round1, dst)
+                } else {
+                    simd::convolve_words(kx, ky, words, ref_stride, w, inter_round0, inter_round1, dst, edge_row)
+                };
+                if done {
+                    return;
+                }
+            }
+        }
         if intermediate.len() < (h + 7) * w {
             intermediate.resize((h + 7) * w, 0);
         }
         if !interior_x && edge_row.len() < span {
             edge_row.resize(span, 0);
         }
-        // Phase 0 is { 0, 0, 0, 128, 0, 0, 0, 0 }: a whole-sample
-        // vertical position reads only intermediate rows 3 ..= h + 2.
-        let rows = if phase_y == 0 { 3..h + 3 } else { 0..h + 7 };
         for r in rows {
             let ry = clip3_i32(0, last_y, y0 + r as i32) as usize;
             let row = &ref_plane[ry * ref_stride..];
@@ -7205,7 +7234,7 @@ pub struct GridObmcContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn obmc_dispatch_leaf(
     grid: &InterModeInfoGrid<'_>,
-    oc: &GridObmcContext<'_>,
+    (avail_u, avail_l): (bool, bool),
     ref_frame_idx: &[u8],
     planes: &mut [PlaneReconContext<'_>],
     mi_row: usize,
@@ -7234,9 +7263,6 @@ fn obmc_dispatch_leaf(
         ref_frame: block_ref_frame as u8,
         mv: [grid.mvs[origin * 4], grid.mvs[origin * 4 + 1]],
     };
-
-    let avail_u = oc.avail_u[origin] != 0;
-    let avail_l = oc.avail_l[origin] != 0;
 
     // §7.11.3.4: the HORIZONTAL (`intermediate[][]`) pass reads
     // `InterpFilters[ candRow ][ candCol ][ 1 ]` (grid slot 1) and the
@@ -7645,6 +7671,7 @@ pub fn reconstruct_inter_frame(
                 0,
                 grid.mi_rows,
                 grid.mi_cols,
+                None,
             )?;
         }
     }
@@ -7680,6 +7707,7 @@ pub(crate) fn reconstruct_inter_leaf_at(
     origin_col: usize,
     frame_mi_rows: u32,
     frame_mi_cols: u32,
+    tile_obmc: Option<(bool, bool)>,
 ) -> Result<(), crate::Error> {
     let mi_rows = grid.mi_rows as usize;
     let mi_cols = grid.mi_cols as usize;
@@ -8083,13 +8111,15 @@ pub(crate) fn reconstruct_inter_leaf_at(
     // no `someUseIntra` sub-block split (OBMC blocks are >= 8×8 luma
     // by the §5.11.27 `use_obmc` eligibility, so the §5.11.33 chroma
     // intra-neighbour split does not arise for them).
-    if leaf_warp.is_none()
-        && let Some(oc) = grid.obmc.as_ref()
-        && oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC
-    {
+    let obmc = tile_obmc.or_else(|| {
+        let oc = grid.obmc.as_ref()?;
+        (oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC)
+            .then(|| (oc.avail_u[origin] != 0, oc.avail_l[origin] != 0))
+    });
+    if leaf_warp.is_none() && let Some(available) = obmc {
         obmc_dispatch_leaf(
             grid,
-            oc,
+            available,
             ref_frame_idx,
             planes,
             mi_row,
@@ -8759,6 +8789,113 @@ mod tests {
                 );
                 assert_eq!(&got[..16], want.as_slice());
                 assert_eq!(got[16], -1);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_byte_prediction_matches_both_literal_roundings() {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        let mut scratch = Vec::new();
+        for (w, h) in [(4usize, 3usize), (8, 8), (12, 5), (32, 2)] {
+            let stride = w + 7;
+            let src: Vec<u8> = (0..stride * (h + 7))
+                .map(|i| match (i + i / stride) % 5 {
+                    0 | 1 => 255,
+                    2 | 3 => 0,
+                    _ => (i * 197 + 17) as u8,
+                })
+                .collect();
+            let wide: Vec<u16> = src.iter().copied().map(u16::from).collect();
+            let mut got = vec![i32::MIN; w * h + 1];
+            for fx in 0..SUBPEL_FILTERS.len() {
+                let fy = (fx + 1) % SUBPEL_FILTERS.len();
+                for px in 0..16 {
+                    for py in 0..16 {
+                        for r1 in [7, 11] {
+                            let y = if py == 0 { 3 } else { 0 };
+                            let want = literal_block_inter_prediction(
+                                &wide, stride, stride as i32, (h + 7) as i32,
+                                3072 + 64 * px as i32, 3072 + 64 * py as i32,
+                                1024, 1024, w, h, fx, fy, 3, r1,
+                            );
+                            assert!(simd::convolve_bytes(
+                                &SUBPEL_FILTERS[fx][px], (py != 0).then_some(&SUBPEL_FILTERS[fy][py]),
+                                &src[y * stride..(y + h + if py == 0 { 0 } else { 7 }) * stride],
+                                stride, w, r1, &mut got[..w * h], &mut scratch,
+                            ));
+                            assert_eq!(&got[..w * h], want.as_slice(), "{w}x{h} {fx},{fy} {px},{py} {r1}");
+                            assert_eq!(got[w * h], i32::MIN);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_word_prediction_keeps_precision_and_rejects_overflow() {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        let (w, h) = (16usize, 5usize);
+        let stride = w + 9;
+        let mut scratch = Vec::new();
+        for (max, r0, single) in [(1023u16, 3, 11), (4095, 5, 9)] {
+            let mut src = (0..stride * (h + 7) - 2)
+                .map(|i| match (i + i / stride) % 5 {
+                    0 | 1 => max,
+                    2 | 3 => 0,
+                    _ => (i * 2753 + 17) as u16 & max,
+                })
+                .collect::<Vec<_>>();
+            let mut got = vec![i32::MIN; w * h + 1];
+            for fx in 0..SUBPEL_FILTERS.len() {
+                let fy = (fx + 2) % SUBPEL_FILTERS.len();
+                for px in 1..16 {
+                    for py in 1..16 {
+                        for r1 in [7, single] {
+                            let want = literal_block_inter_prediction(
+                                &src, stride, (w + 7) as i32, (h + 7) as i32,
+                                3072 + 64 * px as i32, 3072 + 64 * py as i32,
+                                1024, 1024, w, h, fx, fy, r0, r1,
+                            );
+                            assert!(simd::convolve_words(
+                                &SUBPEL_FILTERS[fx][px], &SUBPEL_FILTERS[fy][py],
+                                &src, stride, w, r0, r1, &mut got[..w * h], &mut scratch,
+                            ));
+                            assert_eq!(&got[..w * h], want.as_slice(), "{max} {fx},{fy} {px},{py} {r1}");
+                            assert_eq!(got[w * h], i32::MIN);
+                        }
+                    }
+                }
+            }
+            for at in [0, 7, stride + 12, src.len() - 1] {
+                let orig = src[at];
+                for invalid in [max + 1, u16::MAX] {
+                    src[at] = invalid;
+                    got.fill(i32::MIN);
+                    assert!(!simd::convolve_words(
+                        &SUBPEL_FILTERS[2][8], &SUBPEL_FILTERS[2][8],
+                        &src, stride, w, r0, 7, &mut got[..w * h], &mut scratch,
+                    ));
+                    assert!(got.iter().all(|&x| x == i32::MIN));
+                    convolve_unscaled(
+                        &src, stride, (w + 6) as i32, (h + 6) as i32, 3584, 3584, w, h,
+                        &SUBPEL_FILTERS[2], &SUBPEL_FILTERS[2], r0, 7, &mut got,
+                    );
+                    let want = literal_block_inter_prediction(
+                        &src, stride, (w + 7) as i32, (h + 7) as i32,
+                        3584, 3584, 1024, 1024, w, h, 2, 2, r0, 7,
+                    );
+                    assert_eq!(&got[..w * h], want.as_slice());
+                    assert_eq!(got[w * h], i32::MIN);
+                }
+                src[at] = orig;
             }
         }
     }

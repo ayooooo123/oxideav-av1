@@ -232,6 +232,15 @@ impl RefPlanes {
         self.is_complete().then(|| self.readable(plane))
     }
 
+    #[cfg(all(feature = "decoder", feature = "registry"))]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bufs.iter().map(|buf| match buf {
+            PlaneCells::U8(v) => v.len(),
+            PlaneCells::U16(v) => v.len() * 2,
+            PlaneCells::Final16(v) => v.capacity() * 2,
+        }).sum()
+    }
+
     #[cfg(feature = "decoder")]
     /// Block until at least `luma_rows` luma rows (and the matching
     /// chroma rows) are published, or every row when `luma_rows`

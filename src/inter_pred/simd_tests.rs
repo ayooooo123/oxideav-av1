@@ -93,8 +93,88 @@ fn convolve_u8_rows_match_spec_every_filter_width_and_sample_range() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_horizontal_rows_keep_signed_rounding_and_exact_edges() {
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        return;
+    }
+    use super::simd::convolve_bytes;
+    let mut scratch = Vec::new();
+    let mut state = 0xec1d_3987;
+    for k in crate::inter_pred::SUBPEL_FILTERS.iter().flatten() {
+        for &w in widths() {
+            let stride = w + 13;
+            let mut src = vec![0u8; stride * 2 + w + 7];
+            for (i, v) in src.iter_mut().enumerate() {
+                *v = match i / stride {
+                    0 => next(&mut state) as u8,
+                    1 => if k[(i - stride) % 8] < 0 { 255 } else { 0 },
+                    _ => 255,
+                };
+            }
+            let mut actual = vec![i32::MAX; w * 3 + 1];
+            assert!(convolve_bytes(k, None, &src, stride, w, 7, &mut actual[..w * 3], &mut scratch));
+            for (i, &value) in actual[..w * 3].iter().enumerate() {
+                let base = (i / w) * stride + i % w;
+                let dot = (0..8).map(|t| k[t] * i32::from(src[base + t])).sum::<i32>();
+                assert_eq!(value, (dot + 4) >> 3, "w={w} i={i} taps={k:?}");
+            }
+            assert_eq!(actual[w * 3], i32::MAX);
+        }
+    }
+    let mut guard = [123; 4];
+    for k in [[1; 8], [64; 8], [i32::MIN; 8]] {
+        assert!(!convolve_bytes(&k, None, &[255; 11], 11, 4, 7, &mut guard, &mut scratch));
+        assert_eq!(guard, [123; 4]);
+    }
+    for v in [[129; 8], [i32::MIN; 8]] {
+        assert!(!convolve_bytes(&[16; 8], Some(&v), &[255; 88], 11, 4, 11, &mut guard, &mut scratch));
+        assert_eq!(guard, [123; 4]);
+    }
+}
+
 /// The vertical pass, x86-64 only (the other targets leave it to the
 /// portable loops).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn single_axis_preserves_both_roundings_on_minimum_spans() {
+    if !std::arch::is_x86_feature_detected!("sse4.1") { return; }
+    let mut seed = 5129;
+    let round = |v: i64, n: u32| (v + (1 << (n - 1))) >> n;
+    for k in crate::inter_pred::SUBPEL_FILTERS.iter().flatten() {
+        for vertical in [false, true] {
+            for (r0, r1) in [(3, 7), (3, 11), (5, 7), (5, 9)] {
+                for w in [4, 8, 16, 32] {
+                    let stride = w + if vertical { 2 } else { 7 };
+                    let step = if vertical { stride } else { 1 };
+                    let mut src = vec![0u16; 2 * stride + 7 * step + w];
+                    for (i, v) in src.iter_mut().enumerate() {
+                        *v = match i % 9 {
+                            0 => u16::MAX,
+                            1 => 0,
+                            2 => 32768,
+                            _ => (next(&mut seed) & 4095) as u16,
+                        };
+                    }
+                    let mut out = vec![i32::MIN; 3 * w];
+                    assert!(super::simd::convolve_axis(k, &src, stride, w, vertical, r0, r1, &mut out));
+                    for (i, &got) in out.iter().enumerate() {
+                        let at = i / w * stride + i % w;
+                        let mut sum = 0i64;
+                        for t in 0..8 {
+                            let x = i64::from(src[at + t * step]);
+                            sum += i64::from(k[t]) * if vertical { round(128 * x, r0) } else { x };
+                        }
+                        let want = round(if vertical { sum } else { 128 * round(sum, r0) }, r1);
+                        assert_eq!(i64::from(got), want, "{k:?} {r0}/{r1} {vertical} {w} {i}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn convolve_columns_match_spec_every_filter_width_and_range() {

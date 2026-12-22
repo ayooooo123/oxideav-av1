@@ -27,9 +27,10 @@ encoder = []
 # `oxideav-core` integration: the `registry` module, `register` and the
 # `register!` entry. Registers whichever of the two halves is compiled.
 # Without it the crate has no dependency at all.
-registry = ["dep:oxideav-core"]
+registry = ["dep:oxideav-core", "dep:bytemuck"]
 
 [dependencies]
+bytemuck = { version = "1", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 
 # The examples are measurement harnesses over one half (or both) of the
