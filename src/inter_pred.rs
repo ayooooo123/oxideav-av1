@@ -845,6 +845,34 @@ fn convolve_row_fixed_phase<T: RefSample>(k: &[i32; 8], src: &[T], out: &mut [i3
     }
 }
 
+/// The horizontal filter is identical for all rows that Clip3 maps to
+/// the same source row. Filter each distinct row once, then extend the
+/// result above and below it, even when the entire block is off-plane.
+#[inline]
+fn filter_rows(
+    rows: &mut [i32],
+    w: usize,
+    y: i32,
+    last_y: i32,
+    mut filter: impl FnMut(usize, &mut [i32]),
+) {
+    let count = rows.len() / w;
+    let first = clip3_i32(0, last_y, y) as usize;
+    let top = ((-y).max(0) as usize).min(count - 1);
+    let live = (count - top).min(last_y as usize + 1 - first);
+    let (above, rest) = rows.split_at_mut(top * w);
+    let (distinct, below) = rest.split_at_mut(live * w);
+    for (r, out) in distinct.chunks_exact_mut(w).enumerate() {
+        filter(first + r, out);
+    }
+    for out in above.chunks_exact_mut(w) {
+        out.copy_from_slice(&distinct[..w]);
+    }
+    for out in below.chunks_exact_mut(w) {
+        out.copy_from_slice(&distinct[distinct.len() - w..]);
+    }
+}
+
 /// §7.11.3.4 for an UNSCALED reference (`xStep == yStep == 1 <<
 /// SCALE_SUBPEL_BITS`): every column shares the horizontal phase
 /// `(startX >> 6) & SUBPEL_MASK` and every row the vertical phase,
@@ -880,21 +908,22 @@ fn convolve_unscaled<R: RefSample>(
     CONVOLVE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let (intermediate, edge_row) = &mut *scratch;
-        // Every intermediate row the vertical pass reads is written
-        // first, so the reused buffer needs no clearing.
-        if intermediate.len() < (h + 7) * w {
-            intermediate.resize((h + 7) * w, 0);
-        }
+        // Phase zero uses only the centre row. Write the horizontal
+        // result straight to the prediction instead of staging h + 7 rows.
+        let (first_y, rows) = if phase_y == 0 {
+            (y0 + 3, &mut pred[..h * w])
+        } else {
+            let len = (h + 7) * w;
+            if intermediate.len() < len {
+                intermediate.resize(len, 0);
+            }
+            (y0, &mut intermediate[..len])
+        };
         if !interior_x && edge_row.len() < span {
             edge_row.resize(span, 0);
         }
-        // Phase 0 is { 0, 0, 0, 128, 0, 0, 0, 0 }: a whole-sample
-        // vertical position reads only intermediate rows 3 ..= h + 2.
-        let rows = if phase_y == 0 { 3..h + 3 } else { 0..h + 7 };
-        for r in rows {
-            let ry = clip3_i32(0, last_y, y0 + r as i32) as usize;
+        filter_rows(rows, w, first_y, last_y, |ry, out| {
             let row = &ref_plane[ry * ref_stride..];
-            let out = &mut intermediate[r * w..(r + 1) * w];
             if interior_x {
                 let src = &row[x0 as usize..x0 as usize + span];
                 convolve_row(phase_x, kx, src, out, inter_round0);
@@ -904,20 +933,22 @@ fn convolve_unscaled<R: RefSample>(
                 }
                 convolve_row(phase_x, kx, &edge_row[..span], out, inter_round0);
             }
+        });
+        if phase_y == 0 {
+            // Keep the two signed roundings distinct. For compound
+            // prediction the second one is exactly Round2(128 * x, 7) = x.
+            if inter_round1 != FILTER_BITS {
+                let bias = 1i32 << (inter_round1 - 1);
+                for v in rows {
+                    *v = ((*v << FILTER_BITS) + bias) >> inter_round1;
+                }
+            }
+            return;
         }
         for r in 0..h {
             let rows = &intermediate[r * w..(r + 8) * w];
             let out = &mut pred[r * w..(r + 1) * w];
-            match w {
-                2 => convolve_column_w::<2>(ky, rows, out, inter_round1),
-                4 => convolve_column_w::<4>(ky, rows, out, inter_round1),
-                8 => convolve_column_w::<8>(ky, rows, out, inter_round1),
-                16 => convolve_column_w::<16>(ky, rows, out, inter_round1),
-                32 => convolve_column_w::<32>(ky, rows, out, inter_round1),
-                64 => convolve_column_w::<64>(ky, rows, out, inter_round1),
-                128 => convolve_column_w::<128>(ky, rows, out, inter_round1),
-                _ => convolve_column_fixed_phase(ky, rows, w, out, inter_round1),
-            }
+            convolve_column(ky, rows, out, inter_round1);
         }
     });
 }
@@ -999,6 +1030,22 @@ fn convolve_row_w<const W: usize, T: RefSample>(
     }
 }
 
+/// Even when the reference is scaled, all samples of one output row
+/// use the same vertical phase and eight contiguous intermediate rows.
+#[inline]
+fn convolve_column(k: &[i32; 8], rows: &[i32], out: &mut [i32], shift: u32) {
+    match out.len() {
+        2 => convolve_column_w::<2>(k, rows, out, shift),
+        4 => convolve_column_w::<4>(k, rows, out, shift),
+        8 => convolve_column_w::<8>(k, rows, out, shift),
+        16 => convolve_column_w::<16>(k, rows, out, shift),
+        32 => convolve_column_w::<32>(k, rows, out, shift),
+        64 => convolve_column_w::<64>(k, rows, out, shift),
+        128 => convolve_column_w::<128>(k, rows, out, shift),
+        w => convolve_column_fixed_phase(k, rows, w, out, shift),
+    }
+}
+
 /// [`convolve_column_fixed_phase`] for rows of exactly `W` samples.
 #[inline(always)]
 fn convolve_column_w<const W: usize>(k: &[i32; 8], rows: &[i32], out: &mut [i32], shift: u32) {
@@ -1055,8 +1102,6 @@ fn convolve_scaled<R: RefSample>(
     intermediate: &mut [i32],
     pred: &mut [i32],
 ) {
-    let intermediate_height = intermediate.len() / w;
-
     // ---------- §7.11.3.4 step 1: horizontal filter ----------
     //
     //   for r in 0..intermediateHeight:
@@ -1079,26 +1124,25 @@ fn convolve_scaled<R: RefSample>(
         |p: i32| ((p >> (SCALE_SUBPEL_BITS - SUBPEL_BITS)) as u32 & SUBPEL_MASK) as usize;
     let unscaled = 1i32 << SCALE_SUBPEL_BITS;
     let whole_x = step_x == unscaled && phase_of(start_x) == 0;
-    let rows = if step_y == unscaled && phase_of(start_y) == 0 {
-        3..h + 3
+    let (first_y, rows) = if step_y == unscaled && phase_of(start_y) == 0 {
+        (y_base + 3, &mut intermediate[3 * w..(h + 3) * w])
     } else {
-        0..intermediate_height
+        (y_base, &mut intermediate[..])
     };
-    for r in rows {
-        let ry = clip3_i32(0, last_y, y_base + (r as i32)) as usize;
+    filter_rows(rows, w, first_y, last_y, |ry, row| {
         let row_base = ry * ref_stride;
         if whole_x {
             let x0 = start_x >> SCALE_SUBPEL_BITS;
-            for (c, out) in intermediate[r * w..(r + 1) * w].iter_mut().enumerate() {
+            for (c, out) in row.iter_mut().enumerate() {
                 let rx = clip3_i32(0, last_x, x0 + c as i32) as usize;
                 *out = round2(
                     128 * i64::from(ref_plane[row_base + rx].wide()),
                     inter_round0,
                 ) as i32;
             }
-            continue;
+            return;
         }
-        for c in 0..w {
+        for (c, out) in row.iter_mut().enumerate() {
             let p: i32 = start_x + step_x * (c as i32);
             // §7.11.3.4 phase index `(p >> 6) & SUBPEL_MASK` —
             // `>> 6` reduces SCALE_SUBPEL_BITS=10 to SUBPEL_BITS=4
@@ -1125,9 +1169,9 @@ fn convolve_scaled<R: RefSample>(
                     s += (*coef as i64) * sample;
                 }
             }
-            intermediate[r * w + c] = round2(s, inter_round0) as i32;
+            *out = round2(s, inter_round0) as i32;
         }
-    }
+    });
 
     // ---------- §7.11.3.4 step 2: vertical filter ----------
     //
@@ -1158,10 +1202,14 @@ fn convolve_scaled<R: RefSample>(
             }
             continue;
         }
-        // The intermediate samples are below 2^15 in magnitude (12-bit
-        // samples times a kernel of absolute sum 240, shifted by
-        // InterRound0), so these sums fit i32 as well.
-        for (c, out) in pred[r * w..(r + 1) * w].iter_mut().enumerate() {
+        // All AV1 shifts fit the i32 row kernels. Keep the general
+        // Round2 for callers supplying a zero or wider shift.
+        let dst = &mut pred[r * w..(r + 1) * w];
+        if (1..32).contains(&inter_round1) {
+            convolve_column(coeffs, rows, dst, inter_round1);
+            continue;
+        }
+        for (c, out) in dst.iter_mut().enumerate() {
             let mut s: i32 = 0;
             for (t, coef) in coeffs.iter().enumerate() {
                 s += *coef * rows[t * w + c];
@@ -8739,6 +8787,43 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_vertical_phase_keeps_both_roundings_and_the_output_tail() {
+        let stride = 24;
+        for depth in [8, 10, 12] {
+            let max = (1u16 << depth) - 1;
+            let samples: Vec<u16> = (0..stride * 9)
+                .map(|i| [max, 0, max / 3, 1, max - 1, 13, 0][(i * 5 + i / stride) % 7])
+                .collect();
+            for compound in [false, true] {
+                let rv = rounding_variables(depth, compound).unwrap();
+                let (r0, r1) = (rv.inter_round0, rv.inter_round1);
+                for (w, x, y) in [(4, -3, -2), (9, 5, 3), (16, 9, 7)] {
+                    let fx = if w == 4 {
+                        select_interp_filter_small_block(2)
+                    } else {
+                        2
+                    } as usize;
+                    for phase in 0..16 {
+                        let x = (x << 10) + (phase << 6);
+                        let y = (y << 10) + 63;
+                        let mut pred = vec![i32::MIN; w * 5 + 2];
+                        block_inter_prediction(
+                            0, 0, 0, &samples, stride, 21, 9, x, y, 1024, 1024, w, 5, 2, 1, r0, r1,
+                            &mut pred,
+                        )
+                        .unwrap();
+                        let want = literal_block_inter_prediction(
+                            &samples, stride, 21, 9, x, y, 1024, 1024, w, 5, fx, 1, r0, r1,
+                        );
+                        assert_eq!(&pred[..w * 5], want);
+                        assert_eq!(&pred[w * 5..], &[i32::MIN; 2]);
                     }
                 }
             }
