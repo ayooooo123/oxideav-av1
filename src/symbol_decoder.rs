@@ -380,8 +380,7 @@ impl<'a> SymbolDecoder<'a> {
         let mut symbol = 0u32;
         for (s, &entry) in cdf[..L - 2].iter().enumerate() {
             let f = ((1 << 15) - u32::from(entry)) >> EC_PROB_SHIFT;
-            let split = ((r8 * f) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (n - s as u32 - 1);
+            let split = ((r8 * f) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * (n - s as u32 - 1);
             let below = value < split;
             prev = if below { split } else { prev };
             cur = if below { cur } else { cur.max(split) };
@@ -714,6 +713,15 @@ impl<'a> SymbolDecoder<'a> {
         Ok(x + low)
     }
 
+    /// §8.2.4: arithmetic zero-fill cannot consume more than 14 bits
+    /// beyond the tile. Callers with already sliced tiles need no rescan.
+    pub(crate) fn check_partition_end(&self) -> Result<(), Error> {
+        if self.max_bits < -14 {
+            return Err(Error::SymbolExitUnderflow);
+        }
+        Ok(())
+    }
+
     /// `exit_symbol()` — §8.2.4.
     ///
     /// Consumes the trailing bits of the arithmetic-coded partition and
@@ -729,10 +737,7 @@ impl<'a> SymbolDecoder<'a> {
     /// is `>= -14` whenever this is invoked; we treat a violation as an
     /// [`Error::SymbolExitUnderflow`] rather than panicking.
     pub fn exit_symbol(&mut self) -> Result<(usize, usize), Error> {
-        // Conformance: SymbolMaxBits >= -14.
-        if self.max_bits < -14 {
-            return Err(Error::SymbolExitUnderflow);
-        }
+        self.check_partition_end()?;
 
         // trailingBitPosition = get_position() - Min(15, SymbolMaxBits + 15)
         let mut reader = BitReader::new(self.bytes);
@@ -1280,16 +1285,26 @@ mod tests {
     #[test]
     fn fixed_alphabets_match_the_search_loop_at_every_split() {
         let bytes = [0x21, 0xe5, 0x17, 0xab, 0x42, 0xf9, 0x03, 0x81];
-        for base in [&[16384u16, 32768, 0][..], &[1, 32767, 32768, 16],
-                     &[8192, 16384, 24576, 32768, 32], &[0, 0, 32768, 32768, 0]] {
+        for base in [
+            &[16384u16, 32768, 0][..],
+            &[1, 32767, 32768, 16],
+            &[8192, 16384, 24576, 32768, 32],
+            &[0, 0, 32768, 32768, 0],
+        ] {
             for freeze in [false, true] {
                 let mut fast = SymbolDecoder::init_symbol(&bytes, bytes.len(), freeze).unwrap();
                 let mut slow = SymbolDecoder::init_symbol(&bytes, bytes.len(), freeze).unwrap();
                 let mut a = base.to_vec();
                 let mut b = base.to_vec();
                 for _ in 0..64 {
-                    assert_eq!(fast.read_symbol(&mut a).unwrap(), slow.read_symbol_any(&mut b).unwrap());
-                    assert_eq!((fast.value_reg, fast.range, fast.position()), (slow.value_reg, slow.range, slow.position()));
+                    assert_eq!(
+                        fast.read_symbol(&mut a).unwrap(),
+                        slow.read_symbol_any(&mut b).unwrap()
+                    );
+                    assert_eq!(
+                        (fast.value_reg, fast.range, fast.position()),
+                        (slow.value_reg, slow.range, slow.position())
+                    );
                     assert_eq!(a, b);
                 }
             }
