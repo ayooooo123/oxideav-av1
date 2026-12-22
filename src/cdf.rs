@@ -14508,12 +14508,6 @@ impl PartitionWalker {
         if self.enable_intra_edge_filter != other.enable_intra_edge_filter {
             out.push("enable_intra_edge_filter");
         }
-        if self.walk_avail_u != other.walk_avail_u {
-            out.push("walk_avail_u");
-        }
-        if self.walk_avail_l != other.walk_avail_l {
-            out.push("walk_avail_l");
-        }
         if !pal_eq_i32(&self.local_warp_params, &other.local_warp_params) {
             out.push("local_warp_params");
         }
@@ -16328,16 +16322,6 @@ pub struct PartitionWalker {
     /// residual (the API's default); the frame decoder turns it off.
     #[cfg(feature = "decoder")]
     keep_residual_readouts: bool,
-    /// §5.11.18 per-cell `AvailU` (`is_inside( MiRow - 1, MiCol )`,
-    /// av1-spec line 3915) for the current tile geometry — rebuilt at
-    /// [`Self::begin_tile`] (and at construction) and consumed by the
-    /// in-walk §5.11.33 OBMC dispatch
-    /// ([`Self::predict_inter_leaf_from_walk`]'s
-    /// [`crate::GridObmcContext`] view).
-    walk_avail_u: Vec<u8>,
-    /// §5.11.18 per-cell `AvailL` (`is_inside( MiRow, MiCol - 1 )`,
-    /// av1-spec line 3916) — sibling of [`Self::walk_avail_u`].
-    walk_avail_l: Vec<u8>,
     /// §7.11.3.8 `LocalWarpParams[ 0..6 ]` per cell — stamped at a
     /// `WARPED_CAUSAL` leaf's origin by the §5.11.5 inter arm (the
     /// §7.10.4 sample list + §7.11.3.8 least-squares fit run at the
@@ -17428,18 +17412,6 @@ impl PartitionWalker {
         let mut block_decoded: Vec<u8> = Vec::new();
         block_decoded.try_reserve_exact(bd_len).ok()?;
         block_decoded.resize(bd_len, 0);
-        // §5.11.18 per-cell `AvailU` / `AvailL` for the construction
-        // geometry (rebuilt on every [`Self::begin_tile`]).
-        let mut walk_avail_u: Vec<u8> = Vec::new();
-        walk_avail_u.try_reserve_exact(area).ok()?;
-        let mut walk_avail_l: Vec<u8> = Vec::new();
-        walk_avail_l.try_reserve_exact(area).ok()?;
-        for r in 0..mi_rows {
-            for c in 0..mi_cols {
-                walk_avail_u.push(u8::from(geometry.is_inside(r as i32 - 1, c as i32)));
-                walk_avail_l.push(u8::from(geometry.is_inside(r as i32, c as i32 - 1)));
-            }
-        }
         Some(Self {
             mi_rows,
             mi_cols,
@@ -17467,8 +17439,6 @@ impl PartitionWalker {
             warp_cands_scratch: Vec::new(),
             #[cfg(feature = "decoder")]
             keep_residual_readouts: true,
-            walk_avail_u,
-            walk_avail_l,
             // r464 — materialised lazily by the first WARPED_CAUSAL
             // stamp (`ensure_local_warp_params`): 24 bytes per mi, 18
             // MB of zeros per walker at 12 MP that an intra frame
@@ -17601,8 +17571,6 @@ impl PartitionWalker {
             leaf_i32_scratch: Vec::new(),
             warp_cands_scratch: Vec::new(),
             keep_residual_readouts: false,
-            walk_avail_u: Vec::new(),
-            walk_avail_l: Vec::new(),
             local_warp_params: Vec::new(),
             local_warp_valid: Vec::new(),
             mi_sizes,
@@ -17706,7 +17674,7 @@ impl PartitionWalker {
         num_planes: usize,
         sub_x: u8,
         sub_y: u8,
-        extract_meta: Option<(bool, [bool; 8])>,
+        extract_meta: Option<(bool, [bool; 8], bool)>,
         threads: usize,
     ) -> Option<(Vec<i8>, Vec<i16>, Vec<i32>)> {
         let area = (self.mi_rows as usize) * (self.mi_cols as usize);
@@ -17724,22 +17692,12 @@ impl PartitionWalker {
             self.ensure_curr_frame_plane(plane, rows, cols);
         }
 
-        let (is_inter_meta, past_refs) = extract_meta.unwrap_or((false, [false; 8]));
-        let mut mf_ref_frames: Vec<i8> = if extract_meta.is_some() {
-            vec![-1i8; area]
-        } else {
-            Vec::new()
-        };
-        let mut mf_mvs: Vec<i16> = if extract_meta.is_some() {
-            vec![0i16; area * 2]
-        } else {
-            Vec::new()
-        };
-        let mut saved_segs: Vec<i32> = if extract_meta.is_some() {
-            vec![0i32; area]
-        } else {
-            Vec::new()
-        };
+        let (is_inter_meta, past_refs, save_segments) =
+            extract_meta.unwrap_or((false, [false; 8], false));
+        let motion_cells = if is_inter_meta { area } else { 0 };
+        let mut mf_ref_frames = vec![-1i8; motion_cells];
+        let mut mf_mvs = vec![0i16; motion_cells * 2];
+        let mut saved_segs = vec![0i32; if save_segments { area } else { 0 }];
 
         let frame_mi_cols = self.mi_cols as usize;
         let mut mi_sizes_rest = self.mi_sizes.as_mut_slice();
@@ -17799,17 +17757,14 @@ impl PartitionWalker {
             } else {
                 &mut [][..]
             };
-            let (mf_refs_s, mf_mvs_s, saved_segs_s) = if extract_meta.is_some() {
-                let (mr, rest) = mf_refs_rest.split_at_mut(cells);
-                mf_refs_rest = rest;
-                let (mm, rest) = mf_mvs_rest.split_at_mut(cells * 2);
-                mf_mvs_rest = rest;
-                let (ss, rest) = saved_segs_rest.split_at_mut(cells);
-                saved_segs_rest = rest;
-                (mr, mm, ss)
-            } else {
-                (&mut [][..], &mut [][..], &mut [][..])
-            };
+            let motion_cells = if is_inter_meta { cells } else { 0 };
+            let (mf_refs_s, rest) = mf_refs_rest.split_at_mut(motion_cells);
+            mf_refs_rest = rest;
+            let (mf_mvs_s, rest) = mf_mvs_rest.split_at_mut(motion_cells * 2);
+            mf_mvs_rest = rest;
+            let (saved_segs_s, rest) =
+                saved_segs_rest.split_at_mut(if save_segments { cells } else { 0 });
+            saved_segs_rest = rest;
 
             let y0_l = (r0 * MI_SIZE as u32) as usize;
             let y1_l = (r1 * MI_SIZE as u32) as usize;
@@ -17857,45 +17812,45 @@ impl PartitionWalker {
                                         [sbase * FRAME_LF_COUNT..(sbase + w4) * FRAME_LF_COUNT],
                                 );
                         }
-                        if !saved_segs_s.is_empty() {
+                        if save_segments {
                             let src_seg = &local.segment_ids[sbase..sbase + w4];
                             let dst_seg = &mut saved_segs_s[dbase..dbase + w4];
                             for i in 0..w4 {
                                 dst_seg[i] = src_seg[i].max(0);
                             }
-                            if is_inter_meta && (((r0 as usize) + rr) & 1) == 1 {
-                                let start_cc = (c0u & 1) ^ 1;
-                                let mut cc = start_cc;
-                                while cc < w4 {
-                                    let scell = sbase + cc;
-                                    let dcell = dbase + cc;
-                                    let mut found: Option<(i8, i16, i16)> = None;
-                                    for list in 0..2usize {
-                                        let r = local.ref_frames[scell * 2 + list];
-                                        if r <= 0 || !past_refs[r as usize] {
-                                            continue;
-                                        }
-                                        let (row, col) = if local.mvs.is_empty() {
-                                            (0i16, 0i16)
-                                        } else {
-                                            (
-                                                local.mvs[(scell * 2 + list) * 2],
-                                                local.mvs[(scell * 2 + list) * 2 + 1],
-                                            )
-                                        };
-                                        if i32::from(row).abs() <= REFMVS_LIMIT
-                                            && i32::from(col).abs() <= REFMVS_LIMIT
-                                        {
-                                            found = Some((r, row, col));
-                                        }
+                        }
+                        if is_inter_meta && (((r0 as usize) + rr) & 1) == 1 {
+                            let start_cc = (c0u & 1) ^ 1;
+                            let mut cc = start_cc;
+                            while cc < w4 {
+                                let scell = sbase + cc;
+                                let dcell = dbase + cc;
+                                let mut found: Option<(i8, i16, i16)> = None;
+                                for list in 0..2usize {
+                                    let r = local.ref_frames[scell * 2 + list];
+                                    if r <= 0 || !past_refs[r as usize] {
+                                        continue;
                                     }
-                                    if let Some((r, row, col)) = found {
-                                        mf_refs_s[dcell] = r;
-                                        mf_mvs_s[dcell * 2] = row;
-                                        mf_mvs_s[dcell * 2 + 1] = col;
+                                    let (row, col) = if local.mvs.is_empty() {
+                                        (0i16, 0i16)
+                                    } else {
+                                        (
+                                            local.mvs[(scell * 2 + list) * 2],
+                                            local.mvs[(scell * 2 + list) * 2 + 1],
+                                        )
+                                    };
+                                    if i32::from(row).abs() <= REFMVS_LIMIT
+                                        && i32::from(col).abs() <= REFMVS_LIMIT
+                                    {
+                                        found = Some((r, row, col));
                                     }
-                                    cc += 2;
                                 }
+                                if let Some((r, row, col)) = found {
+                                    mf_refs_s[dcell] = r;
+                                    mf_mvs_s[dcell * 2] = row;
+                                    mf_mvs_s[dcell * 2 + 1] = col;
+                                }
+                                cc += 2;
                             }
                         }
                     }
@@ -20683,9 +20638,17 @@ impl PartitionWalker {
         // plane contexts borrow the `CurrFrame` planes mutably (the
         // §7.11.3.1 process writes its prediction straight into them).
         {
-            if self.walk_avail_u.len() < cells || self.walk_avail_l.len() < cells {
+            if self.motion_modes.len() < cells {
                 return Err(crate::Error::PartitionWalkOutOfRange);
             }
+            // §5.11.18: only an OBMC leaf reads AvailU/L, at its origin.
+            // The walker has the current tile bounds even for serial tiles
+            // whose top and left edges are inside the frame.
+            let origin = mi_row as usize * mi_cols as usize + mi_col as usize;
+            let obmc = (self.motion_modes[origin] == MOTION_MODE_OBMC).then(|| {
+                let (r, c) = (mi_row as i32, mi_col as i32);
+                (self.geometry.is_inside(r - 1, c), self.geometry.is_inside(r, c - 1))
+            });
             let grid = crate::InterModeInfoGrid {
                 mi_sizes: &self.mi_sizes,
                 is_inters: &self.is_inters,
@@ -20721,11 +20684,7 @@ impl PartitionWalker {
                     force_integer_mv: ctx.force_integer_mv,
                     is_scaled: &is_scaled_by_ref,
                 }),
-                obmc: Some(crate::GridObmcContext {
-                    motion_modes: &self.motion_modes,
-                    avail_u: &self.walk_avail_u,
-                    avail_l: &self.walk_avail_l,
-                }),
+                obmc: None,
             };
             let mut scratch_iter = self.curr_frame.iter_mut();
             let (s0, s1, s2) = (
@@ -20783,6 +20742,7 @@ impl PartitionWalker {
                 self.lr_origin.1 as usize,
                 self.frame_mi_dims.0,
                 self.frame_mi_dims.1,
+                obmc,
             )?;
         }
 
@@ -24681,35 +24641,6 @@ impl PartitionWalker {
         self.clear_txb_left_context();
         self.current_delta_lf = [0; FRAME_LF_COUNT];
         self.reset_lr_refs();
-        // §5.11.18 per-cell `AvailU` / `AvailL` follow the tile
-        // geometry (`is_inside` is tile-relative) — rebuild for the
-        // in-walk §5.11.33 OBMC dispatch.
-        // r481 — row-slice fills: `is_inside( r - 1, c )` holds exactly
-        // for `r - 1` in the tile's rows and `c` in its columns,
-        // `is_inside( r, c - 1 )` for `r` in its rows and `c - 1` in
-        // its columns.
-        let (rows, cols) = (self.mi_rows as usize, self.mi_cols as usize);
-        let g = self.geometry;
-        self.walk_avail_u.clear();
-        self.walk_avail_u.resize(rows * cols, 0);
-        self.walk_avail_l.clear();
-        self.walk_avail_l.resize(rows * cols, 0);
-        let (cs, ce) = (
-            (g.mi_col_start as usize).min(cols),
-            (g.mi_col_end as usize).min(cols),
-        );
-        let (ls, le) = (
-            (g.mi_col_start as usize + 1).min(cols),
-            (g.mi_col_end as usize + 1).min(cols),
-        );
-        for r in (g.mi_row_start as usize).min(rows)..(g.mi_row_end as usize).min(rows) {
-            if r + 1 < rows && cs < ce {
-                self.walk_avail_u[(r + 1) * cols + cs..(r + 1) * cols + ce].fill(1);
-            }
-            if ls < le {
-                self.walk_avail_l[r * cols + ls..r * cols + le].fill(1);
-            }
-        }
     }
 
     /// §8.3.2 `all_zero` ctx (av1-spec p.370-371) — the

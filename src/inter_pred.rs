@@ -7205,7 +7205,7 @@ pub struct GridObmcContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn obmc_dispatch_leaf(
     grid: &InterModeInfoGrid<'_>,
-    oc: &GridObmcContext<'_>,
+    (avail_u, avail_l): (bool, bool),
     ref_frame_idx: &[u8],
     planes: &mut [PlaneReconContext<'_>],
     mi_row: usize,
@@ -7234,9 +7234,6 @@ fn obmc_dispatch_leaf(
         ref_frame: block_ref_frame as u8,
         mv: [grid.mvs[origin * 4], grid.mvs[origin * 4 + 1]],
     };
-
-    let avail_u = oc.avail_u[origin] != 0;
-    let avail_l = oc.avail_l[origin] != 0;
 
     // §7.11.3.4: the HORIZONTAL (`intermediate[][]`) pass reads
     // `InterpFilters[ candRow ][ candCol ][ 1 ]` (grid slot 1) and the
@@ -7645,6 +7642,7 @@ pub fn reconstruct_inter_frame(
                 0,
                 grid.mi_rows,
                 grid.mi_cols,
+                None,
             )?;
         }
     }
@@ -7680,6 +7678,7 @@ pub(crate) fn reconstruct_inter_leaf_at(
     origin_col: usize,
     frame_mi_rows: u32,
     frame_mi_cols: u32,
+    tile_obmc: Option<(bool, bool)>,
 ) -> Result<(), crate::Error> {
     let mi_rows = grid.mi_rows as usize;
     let mi_cols = grid.mi_cols as usize;
@@ -8083,13 +8082,15 @@ pub(crate) fn reconstruct_inter_leaf_at(
     // no `someUseIntra` sub-block split (OBMC blocks are >= 8×8 luma
     // by the §5.11.27 `use_obmc` eligibility, so the §5.11.33 chroma
     // intra-neighbour split does not arise for them).
-    if leaf_warp.is_none()
-        && let Some(oc) = grid.obmc.as_ref()
-        && oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC
-    {
+    let obmc = tile_obmc.or_else(|| {
+        let oc = grid.obmc.as_ref()?;
+        (oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC)
+            .then(|| (oc.avail_u[origin] != 0, oc.avail_l[origin] != 0))
+    });
+    if leaf_warp.is_none() && let Some(available) = obmc {
         obmc_dispatch_leaf(
             grid,
-            oc,
+            available,
             ref_frame_idx,
             planes,
             mi_row,
