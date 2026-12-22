@@ -5,11 +5,15 @@
 use oxideav_core::{
     CodecId, CodecParameters, ColorSignal, Decoder, Error as CoreError, ExecutionContext,
     Frame as CoreFrame, Packet, PixelFormat, Rational, Result as CoreResult, VideoFrame,
-    VideoPlane,
+    DecodedFrame, VideoPicture, VideoPlane,
 };
 
 use crate::codec_config::Av1CodecConfig;
 use crate::decoder::{PendingSpecFrame, SpecDecodeSession, SpecFrame};
+use crate::decoder::frame_driver::DisplayFrame;
+use crate::decoder::ref_planes::RefPlanes;
+use crate::inter_pred::RefSamples;
+use std::sync::Arc;
 use crate::sequence_header::SequenceHeader;
 
 /// Decoder factory — the [`CodecInfo::decoder`] callback.
@@ -125,7 +129,7 @@ struct Av1Decoder {
     /// The first frame of a new shape, held back for one call while
     /// the `Frame::StreamParams` event announcing it is returned
     /// (`shown` already describes it).
-    held: Option<VideoFrame>,
+    held: Option<(DisplayFrame, Option<i64>)>,
     /// The layout an `av1C` extradata record states — the answer
     /// before any sequence header was seen (a record without
     /// `configOBUs` carries no size).
@@ -286,6 +290,7 @@ impl Decoder for Av1Decoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> CoreResult<()> {
+        let start = queue_micros();
         // Each frame is queued with the sequence-header shape current
         // right after its temporal unit decoded (a new coded video
         // sequence starts with its header, ahead of its frames).
@@ -325,62 +330,31 @@ impl Decoder for Av1Decoder {
                 .map_err(|e| CoreError::invalid(format!("oxideav-av1: {e}")))?;
             push(&mut self.queue, &self.session, frames);
         }
+        let end = queue_micros();
+        eprintln!("FEED {end} {} {} {} {}", packet.pts.unwrap_or(-1), end-start, self.queue.len(), self.session.max_lookahead());
         // The session bounds the frames in flight on its workers.
         Ok(())
     }
 
     fn receive_frame(&mut self) -> CoreResult<CoreFrame> {
-        // The frame whose shape change was announced on the previous
-        // call comes out first.
-        if let Some(frame) = self.held.take() {
-            return Ok(CoreFrame::Video(frame));
-        }
-        // A frame still decoding holds back the queue until the caller
-        // flushes or the bounded lookahead window is full (then the head
-        // frame is waited for so the output queue cannot grow unboundedly).
-        let limit = self.session.max_lookahead();
-        let ready = match self.queue.front() {
-            Some((f, _, _)) => self.eof || f.is_ready() || self.queue.len() >= limit,
-            None => false,
-        };
-        if !ready {
-            return Err(if self.eof && self.queue.is_empty() {
-                CoreError::Eof
-            } else {
-                CoreError::NeedMore
-            });
-        }
-        let (frame, pts, seq) = self.queue.pop_front().expect("front checked above");
-        let frame = frame
-            .into_frame()
-            .map_err(|e| CoreError::invalid(format!("oxideav-av1: {e}")))?;
-        let size = frame
-            .plane_dims
-            .first()
-            .copied()
-            .unwrap_or((frame.width, frame.height));
-        let shape = OutputShape { size, seq };
-        // The first frame resolves the description (no bump, no
-        // event). A later frame of a different shape — a new sequence
-        // header's layout / colour signal / picture rate, or a new
-        // frame size (§5.9.5 / §5.9.7 / §5.9.8 superres, a §7.21
-        // `show_existing_frame` of a slot holding another size) — is
-        // announced first: the generation moves and a
-        // `Frame::StreamParams` event carrying the new description is
-        // returned, with the frame held for the next call. The queue is
-        // in output order, so every frame of the old shape (the ones
-        // still decoding included) has already been returned.
-        let changed = self.shown.is_some_and(|prev| !prev.same_output(&shape));
-        self.shown = Some(shape);
-        let video = spec_frame_to_video_frame(frame, pts);
-        if changed {
-            self.generation = self.generation.wrapping_add(1);
-            self.held = Some(video);
-            return Ok(CoreFrame::StreamParams(Box::new(
-                shape.to_params(&self.codec_id),
-            )));
-        }
-        Ok(CoreFrame::Video(video))
+        Ok(match self.receive_output()? {
+            Output::Event(frame) => frame,
+            Output::Video(frame, pts) => CoreFrame::Video(spec_frame_to_video_frame(frame.packed(), pts)),
+        })
+    }
+
+    fn receive_decoded(&mut self) -> CoreResult<DecodedFrame> {
+        Ok(match self.receive_output()? {
+            Output::Event(frame) => DecodedFrame::Owned(frame),
+            Output::Video(DisplayFrame::Stored(store, depth), pts)
+                if depth == 8 || cfg!(target_endian = "little") =>
+            {
+                DecodedFrame::Picture(Box::new(StoredPicture { store, pts }))
+            }
+            Output::Video(frame, pts) => DecodedFrame::Owned(CoreFrame::Video(
+                spec_frame_to_video_frame(frame.packed(), pts),
+            )),
+        })
     }
 
     fn flush(&mut self) -> CoreResult<()> {
@@ -461,6 +435,87 @@ impl Decoder for Av1Decoder {
         // tiles `threads`-wide and the post-filters run by row band,
         // byte-identical to the serial decode for any budget.
         self.session.set_threads(ctx.threads.max(1));
+    }
+}
+
+enum Output {
+    Event(CoreFrame),
+    Video(DisplayFrame, Option<i64>),
+}
+
+fn queue_micros() -> u128 {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_micros()
+}
+
+impl Av1Decoder {
+    fn receive_output(&mut self) -> CoreResult<Output> {
+        if let Some((frame, pts)) = self.held.take() {
+            return Ok(Output::Video(frame, pts));
+        }
+        // Wait on the oldest picture only at EOF or when the bounded
+        // lookahead is full. Consume pictures in presentation order.
+        let Some((front, _, _)) = self.queue.front() else {
+            return Err(if self.eof { CoreError::Eof } else { CoreError::NeedMore });
+        };
+        if !self.eof && !front.is_ready() && self.queue.len() < self.session.max_lookahead() {
+            return Err(CoreError::NeedMore);
+        }
+        let start = queue_micros();
+        let ready = self.queue.iter().take_while(|(f,_,_)| f.is_ready()).count();
+        let (frame, pts, seq) = self.queue.pop_front().expect("front checked above");
+        let frame = frame.into_display()
+            .map_err(|e| CoreError::invalid(format!("oxideav-av1: {e}")))?;
+        let end = queue_micros();
+        eprintln!("TAKE {end} {} {} {} {ready}", pts.unwrap_or(-1), end-start, self.queue.len()+1);
+        let shape = OutputShape { size: frame.dimensions(), seq };
+        // The first picture establishes the description. Announce each
+        // change before handing out the first picture of the new shape.
+        let changed = self.shown.replace(shape).is_some_and(|prev| !prev.same_output(&shape));
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.held = Some((frame, pts));
+            return Ok(Output::Event(CoreFrame::StreamParams(Box::new(
+                shape.to_params(&self.codec_id),
+            ))));
+        }
+        Ok(Output::Video(frame, pts))
+    }
+}
+
+struct StoredPicture {
+    store: Arc<RefPlanes>,
+    pts: Option<i64>,
+}
+
+impl VideoPicture for StoredPicture {
+    fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    fn plane_count(&self) -> usize {
+        self.store.dims().len()
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.store.dims().get(plane).map_or(0, |&(_, h)| h as usize)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        let &(width, height) = self.store.dims().get(plane)?;
+        if row >= height as usize {
+            return None;
+        }
+        let start = row * width as usize;
+        let range = start..start + width as usize;
+        match self.store.full(plane)? {
+            RefSamples::U8(s) => s.get(range),
+            RefSamples::U16(s) => s.get(range).map(bytemuck::cast_slice),
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.store.retained_bytes()
     }
 }
 
