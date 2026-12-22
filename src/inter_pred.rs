@@ -7205,7 +7205,7 @@ pub struct GridObmcContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn obmc_dispatch_leaf(
     grid: &InterModeInfoGrid<'_>,
-    oc: &GridObmcContext<'_>,
+    (avail_u, avail_l): (bool, bool),
     ref_frame_idx: &[u8],
     planes: &mut [PlaneReconContext<'_>],
     mi_row: usize,
@@ -7234,9 +7234,6 @@ fn obmc_dispatch_leaf(
         ref_frame: block_ref_frame as u8,
         mv: [grid.mvs[origin * 4], grid.mvs[origin * 4 + 1]],
     };
-
-    let avail_u = oc.avail_u[origin] != 0;
-    let avail_l = oc.avail_l[origin] != 0;
 
     // §7.11.3.4: the HORIZONTAL (`intermediate[][]`) pass reads
     // `InterpFilters[ candRow ][ candCol ][ 1 ]` (grid slot 1) and the
@@ -7645,6 +7642,7 @@ pub fn reconstruct_inter_frame(
                 0,
                 grid.mi_rows,
                 grid.mi_cols,
+                None,
             )?;
         }
     }
@@ -7680,6 +7678,7 @@ pub(crate) fn reconstruct_inter_leaf_at(
     origin_col: usize,
     frame_mi_rows: u32,
     frame_mi_cols: u32,
+    tile_obmc: Option<(bool, bool)>,
 ) -> Result<(), crate::Error> {
     let mi_rows = grid.mi_rows as usize;
     let mi_cols = grid.mi_cols as usize;
@@ -8083,13 +8082,15 @@ pub(crate) fn reconstruct_inter_leaf_at(
     // no `someUseIntra` sub-block split (OBMC blocks are >= 8×8 luma
     // by the §5.11.27 `use_obmc` eligibility, so the §5.11.33 chroma
     // intra-neighbour split does not arise for them).
-    if leaf_warp.is_none()
-        && let Some(oc) = grid.obmc.as_ref()
-        && oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC
-    {
+    let obmc = tile_obmc.or_else(|| {
+        let oc = grid.obmc.as_ref()?;
+        (oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC)
+            .then(|| (oc.avail_u[origin] != 0, oc.avail_l[origin] != 0))
+    });
+    if leaf_warp.is_none() && let Some(available) = obmc {
         obmc_dispatch_leaf(
             grid,
-            oc,
+            available,
             ref_frame_idx,
             planes,
             mi_row,
@@ -8462,6 +8463,8 @@ pub fn motion_field_estimation_core(
     mfmvs
 }
 
+/// Decoder-only: the slots contain just the odd §7.9.2 cells in raster
+/// order. The public encoder interface above still takes full mi grids.
 /// Parallel §7.9 motion-field estimation: because `MAX_OFFSET_HEIGHT == 0`,
 /// projections never leave their 8-row (`y8 >> 3`) superblock band, so
 /// partitioning `0..h8` on multiples of 8 across `threads` is bit-identical
@@ -8479,17 +8482,7 @@ pub(crate) fn motion_field_estimation_parallel(
 ) -> crate::cdf::MotionFieldMvs {
     let h8 = (mi_rows >> 1) as i32;
     let w8 = (mi_cols >> 1) as i32;
-    if threads <= 1 || h8 < 32 {
-        return motion_field_estimation_core(
-            slots,
-            ref_frame_idx,
-            order_hints,
-            order_hint,
-            hint_bits,
-            mi_rows,
-            mi_cols,
-        );
-    }
+    let threads = if h8 < 32 { 1 } else { threads.max(1) };
     use crate::cdf::{MotionFieldMvs, ProjectedMv};
     const MFMV_STACK_SIZE: i32 = 3;
     const MAX_FRAME_DISTANCE: i32 = 31;
@@ -8578,11 +8571,9 @@ pub(crate) fn motion_field_estimation_parallel(
                     continue;
                 }
                 for y8 in y0..y1 {
-                    let row = (2 * y8 + 1) as usize;
-                    let row_base = row * (mi_cols as usize);
+                    let row_base = y8 as usize * w8 as usize;
                     for x8 in 0..w8 {
-                        let col = (2 * x8 + 1) as usize;
-                        let cell = row_base + col;
+                        let cell = row_base + x8 as usize;
                         let src_ref = slot.mf_ref_frames[cell];
                         if src_ref <= 0 {
                             continue;
@@ -8651,6 +8642,48 @@ pub(crate) fn motion_field_estimation_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_motion_matches_full_grid_across_projection_bands() {
+        for (rows, cols) in [(18u32, 22u32), (74, 102)] {
+            let mut ids = vec![-1i8; (rows * cols) as usize];
+            let mut mvs = vec![0i16; ids.len() * 2];
+            let mut compact_ids = Vec::new();
+            let mut compact_mvs = Vec::new();
+            for y in (1..rows).step_by(2) {
+                for x in (1..cols).step_by(2) {
+                    let i = (y * cols + x) as usize;
+                    ids[i] = if i % 5 == 0 { -1 } else { 1 };
+                    mvs[2 * i] = (y % 39) as i16 - 19;
+                    mvs[2 * i + 1] = (x % 151) as i16 - 75;
+                    compact_ids.push(ids[i]);
+                    compact_mvs.extend_from_slice(&mvs[2 * i..2 * i + 2]);
+                }
+            }
+            let slot = MotionFieldSlot {
+                mf_mvs: &mvs, mf_ref_frames: &ids, saved_order_hints: [2; 8],
+                mi_rows: rows, mi_cols: cols, frame_is_intra: false,
+            };
+            let compact = MotionFieldSlot {
+                mf_mvs: &compact_mvs, mf_ref_frames: &compact_ids, ..slot
+            };
+            let hints = [4; 8];
+            let expected = motion_field_estimation_core(&[Some(slot); 8], &[0; 7], &hints, 6, 6, rows, cols);
+            assert_ne!(expected.get(1, 0, 0), expected.get(1, 2, 2));
+            for threads in [1, 4] {
+                let actual = motion_field_estimation_parallel(
+                    &[Some(compact); 8], &[0; 7], &hints, 6, 6, rows, cols, threads,
+                );
+                for y in 0..rows / 2 {
+                    for x in 0..cols / 2 {
+                        for reference in 1..=7 {
+                            assert_eq!(actual.get(reference, y, x), expected.get(reference, y, x));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Section 7.11.3.4 evaluated literally: every tap clamped, i64 sums.
     #[allow(clippy::too_many_arguments)]
