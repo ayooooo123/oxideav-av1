@@ -7150,8 +7150,7 @@ impl PSearchCtx {
             }),
             // r419 — §7.11.3.9 OBMC context: an `OBMC` trial routes
             // through the decoder's own neighbour-scan dispatch over
-            // the committed grids (the decode frame walk threads the
-            // identical trio).
+            // the committed grids.
             obmc: Some(crate::GridObmcContext {
                 motion_modes,
                 avail_u: avail_us,
@@ -7201,6 +7200,7 @@ impl PSearchCtx {
             0,
             grid.mi_rows,
             grid.mi_cols,
+            None,
         )
     }
 }
