@@ -629,35 +629,36 @@ pub(crate) fn self_guided_filter_src<S: LrSource, P: Sample>(
     let w1 = (ctx.lr_sgr_xqd)(plane, geom.unit_row, geom.unit_col, 1);
     // av1-spec p.330 lines 18233-18241: box_filter twice, with the
     // per-pass `(r, eps)` from Sgr_Params[set].
-    let flt0 = box_filter_src(src, geom, ctx.bit_depth, r0, eps0, 0);
-    let flt1 = box_filter_src(src, geom, ctx.bit_depth, r1, eps1, 1);
+    let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
+    let flt0 = (r0 != 0 && w0 != 0).then(|| box_filter_src(src, geom, ctx.bit_depth, r0, eps0, 0));
+    let flt1 = (r1 != 0 && w2 != 0).then(|| box_filter_src(src, geom, ctx.bit_depth, r1, eps1, 1));
     // av1-spec p.330 lines 18258-18272: per-sample projection.
     let h = geom.h as usize;
     let w = geom.w as usize;
     let lr_rows = lr.rows as i32;
     let lr_cols = lr.cols as i32;
-    let lr_cols_usize = lr.cols as usize;
+    let x = geom.x as usize;
+    let width = w.min((lr_cols as usize).saturating_sub(x));
+    if width == 0 {
+        return;
+    }
+    let mut centers = vec![0; width];
     for i in 0..h {
-        for j in 0..w {
-            let py = geom.y as i32 + i as i32;
-            let px = geom.x as i32 + j as i32;
-            // av1-spec p.330 line 18260: u = CDEF[y + i][x + j] << RST_BITS.
-            let u = src.cdef_at(px, py) << SGRPROJ_RST_BITS;
-            let out = sgr_project(
-                u,
-                flt0[i * w + j],
-                flt1[i * w + j],
-                w0,
-                w1,
-                r0,
-                r1,
-                ctx.bit_depth,
-            );
-            let wy = py - out_row0;
-            if wy < 0 || wy >= lr_rows || px < 0 || px >= lr_cols {
-                continue;
-            }
-            lr.samples[(wy as usize) * lr_cols_usize + px as usize] = P::narrow(out);
+        let y = geom.y as i32 + i as i32;
+        let wy = y - out_row0;
+        if !(0..lr_rows).contains(&wy) {
+            continue;
+        }
+        src.cdef_row(x as i32, y, &mut centers);
+        for u in &mut centers {
+            *u <<= SGRPROJ_RST_BITS;
+        }
+        let at = wy as usize * lr.cols as usize + x;
+        let dst = &mut lr.samples[at..at + width];
+        let a = flt0.as_ref().map_or(&centers[..], |f| &f[i * w..][..width]);
+        let b = flt1.as_ref().map_or(&centers[..], |f| &f[i * w..][..width]);
+        for (j, d) in dst.iter_mut().enumerate() {
+            *d = P::narrow(sgr_project(centers[j], a[j], b[j], w0, w1, r0, r1, ctx.bit_depth));
         }
     }
 }
@@ -763,76 +764,55 @@ pub(crate) fn box_filter_src<S: LrSource>(
     // A / B span [-1, h + 1] × [-1, w + 1] per av1-spec p.331 line 18298.
     let aw = w + 2;
     let ah = h + 2;
-    let mut a_arr = vec![0i32; ah * aw];
-    let mut b_arr = vec![0i32; ah * aw];
+    // A coefficient row is dead after the convolution directly below
+    // it. Rotate three rows rather than storing two full stripe images.
+    // Every tap applies the same nonnegative weight to A and B. Pack
+    // A below B: at most 32 × 256 = 8192, so it never carries into B.
+    // Even a signed 32-bit B scaled by 32 and shifted 14 bits fits i64.
+    const B_SHIFT: u32 = 14;
+    let mut ab = vec![0i64; 3 * aw];
     let bd_shift_a = 2 * (bit_depth as i32 - 8).max(0);
     let bd_shift_b = (bit_depth as i32 - 8).max(0);
-    // Gather the source window once: rows `-1 - r ..= h + r`, columns
-    // `-1 - r ..= w + r` relative to the rectangle origin (§7.17.6
-    // routing per sample).
+    // Sum vertically first. Keep one more slot than the window so we
+    // can gather a new §7.17.6 row before subtracting the expired one.
     let sw = aw + 2 * ru;
     let sh = ah + 2 * ru;
-    let mut src = vec![0i64; sh * sw];
-    let mut row_buf = vec![0i32; sw];
-    for (sy, row) in src.chunks_mut(sw).enumerate() {
-        let y = geom.y as i32 + sy as i32 - 1 - r;
-        src_view.source_row(geom.x as i32 - 1 - r, y, geom, &mut row_buf);
-        for (v, &c) in row.iter_mut().zip(row_buf.iter()) {
-            *v = i64::from(c);
-        }
-    }
-    // Horizontal running sums over `2r + 1` columns, then vertical
-    // over `2r + 1` rows: `b_acc = Σ c`, `a_acc = Σ c²`.
     let win = 2 * ru + 1;
-    let mut row_b = vec![0i64; sh * aw];
-    let mut row_a = vec![0i64; sh * aw];
+    let mut rows = vec![0i32; (win + 1) * sw];
+    // A column's square sum and sample sum enter and leave together.
+    let mut columns = vec![[0i64; 2]; sw];
     for sy in 0..sh {
-        let srow = &src[sy * sw..(sy + 1) * sw];
-        let mut sb: i64 = 0;
-        let mut sa: i64 = 0;
-        for &c in &srow[..win] {
-            sb += c;
-            sa += c * c;
+        let slot = sy % (win + 1);
+        let expired = (slot + 1) % (win + 1);
+        let y = geom.y as i32 + sy as i32 - 1 - r;
+        src_view.source_row(geom.x as i32 - 1 - r, y, geom, &mut rows[slot * sw..][..sw]);
+        let new = &rows[slot * sw..][..sw];
+        let old = &rows[expired * sw..][..sw];
+        for ((col, &next), &prev) in columns.iter_mut().zip(new).zip(old) {
+            let delta = i64::from(next) - i64::from(prev);
+            col[0] += delta * (i64::from(next) + i64::from(prev));
+            col[1] += delta;
         }
-        row_b[sy * aw] = sb;
-        row_a[sy * aw] = sa;
-        for j in 1..aw {
-            let out = srow[j - 1];
-            let inc = srow[j - 1 + win];
-            sb += inc - out;
-            sa += inc * inc - out * out;
-            row_b[sy * aw + j] = sb;
-            row_a[sy * aw + j] = sa;
-        }
-    }
-    let mut col_b = vec![0i64; aw];
-    let mut col_a = vec![0i64; aw];
-    for sy in 0..win {
-        for j in 0..aw {
-            col_b[j] += row_b[sy * aw + j];
-            col_a[j] += row_a[sy * aw + j];
-        }
-    }
-    for ai in 0..ah {
-        if ai > 0 {
-            let out_row = ai - 1;
-            let in_row = ai - 1 + win;
-            for j in 0..aw {
-                col_b[j] += row_b[in_row * aw + j] - row_b[out_row * aw + j];
-                col_a[j] += row_a[in_row * aw + j] - row_a[out_row * aw + j];
-            }
-        }
-        // r487 — the `pass == 0` weights below read `A` / `B` only on
-        // the rows where `( i + dy ) & 1` is set, i.e. the EVEN rows
-        // of these arrays (`ai = i + dy + 1`): the odd rows are never
-        // read, so they are not computed (the sliding sums above
-        // still advance through them).
-        if pass == 0 && ai % 2 == 1 {
+        if sy + 1 < win {
             continue;
         }
-        for aj in 0..aw {
-            let a_acc = col_a[aj];
-            let b_acc = col_b[aj];
+        let ai = sy + 1 - win;
+        let row_p = (ai % 3) * aw;
+        // Pass 0 only needs the even A/B rows. Still emit the output
+        // row on odd iterations, with just the already-computed centre.
+        let count = if pass == 0 && ai % 2 == 1 { 0 } else { aw };
+        let mut carry = [0; 2];
+        if count != 0 {
+            for &[sq, total] in &columns[..win - 1] {
+                carry[0] += sq;
+                carry[1] += total;
+            }
+        }
+        let tails = &columns[win - 1..];
+        for ((dst, start), end) in ab[row_p..][..count].iter_mut().zip(&columns).zip(tails) {
+            let a_acc = carry[0] + end[0];
+            let b_acc = carry[1] + end[1];
+            carry = [a_acc - start[0], b_acc - start[1]];
             // av1-spec p.332 lines 18323-18324: Round2 by bit-depth shift.
             let a_r = round2_i64(a_acc, bd_shift_a as u32) as i32;
             let d_r = round2_i64(b_acc, bd_shift_b as u32) as i32;
@@ -844,9 +824,12 @@ pub(crate) fn box_filter_src<S: LrSource>(
             // r487 — by table for `z` in `0..255` (every value a
             // non-wrapped product reaches); the formula itself only
             // for a wrapped negative `z`.
-            let a2 = if z >= 255 {
-                256
-            } else if z >= 0 {
+            if z >= 255 {
+                // Unit slope leaves no mean term.
+                *dst = 256;
+                continue;
+            }
+            let a2 = if z >= 0 {
                 i32::from(SGR_A2_BY_Z[z as usize])
             } else {
                 ((z << SGRPROJ_SGR_BITS) + (z / 2)) / (z + 1)
@@ -858,13 +841,11 @@ pub(crate) fn box_filter_src<S: LrSource>(
             // 10/12-bit profiles before the `i64` multiply.
             let b_eff = b_acc.clamp(i32::MIN as i64, i32::MAX as i64);
             let b2 = i64::from((1i32 << SGRPROJ_SGR_BITS) - a2) * b_eff * i64::from(one_over_n);
-            a_arr[ai * aw + aj] = a2;
-            b_arr[ai * aw + aj] = round2_i64(b2, SGRPROJ_RECIP_BITS) as i32;
+            let b = round2_i64(b2, SGRPROJ_RECIP_BITS) as i32;
+            *dst = (i64::from(b) << B_SHIFT) + i64::from(a2);
         }
-    }
-    // av1-spec p.332 lines 18359-18385: F[i][j] from weighted 3×3 of
-    // (A, B) and the centre `u = UpscaledCdefFrame[plane][y + i][x + j]`.
-    for i in 0..h {
+        // §7.17.3: emit F as soon as all three coefficient rows exist.
+        let Some(i) = ai.checked_sub(2) else { continue };
         // av1-spec p.332 lines 18360-18362: shift = 5 by default, 4 on
         // odd rows when pass == 0.
         let shift = if pass == 0 && (i & 1) == 1 {
@@ -873,46 +854,28 @@ pub(crate) fn box_filter_src<S: LrSource>(
             5u32
         };
         let py = geom.y as i32 + i as i32;
-        let row_m = (i) * aw;
-        let row_c = (i + 1) * aw;
-        let row_p = (i + 2) * aw;
-        for j in 0..w {
-            let (a_sum, b_sum): (i64, i64) = if pass == 0 {
-                // Odd-row neighbours only: weights 6 at dx = 0, 5 at
-                // dx = ±1, on the rows whose block-local index is odd.
-                let mut a: i64 = 0;
-                let mut b: i64 = 0;
-                for (dy, base) in [(-1i32, row_m), (0, row_c), (1, row_p)] {
-                    if ((i as i32 + dy) & 1) != 0 {
-                        a += 6 * a_arr[base + j + 1] as i64
-                            + 5 * (a_arr[base + j] as i64 + a_arr[base + j + 2] as i64);
-                        b += 6 * b_arr[base + j + 1] as i64
-                            + 5 * (b_arr[base + j] as i64 + b_arr[base + j + 2] as i64);
-                    }
-                }
-                (a, b)
-            } else {
-                let cross = |arr: &[i32]| -> i64 {
-                    4 * (arr[row_c + j + 1] as i64
-                        + arr[row_c + j] as i64
-                        + arr[row_c + j + 2] as i64
-                        + arr[row_m + j + 1] as i64
-                        + arr[row_p + j + 1] as i64)
-                        + 3 * (arr[row_m + j] as i64
-                            + arr[row_m + j + 2] as i64
-                            + arr[row_p + j] as i64
-                            + arr[row_p + j + 2] as i64)
+        let row_m = (i % 3) * aw;
+        let row_c = ((i + 1) % 3) * aw;
+        let output = &mut f[i * w..][..w];
+        src_view.cdef_row(geom.x as i32, py, output);
+        let top = &ab[row_m..][..aw];
+        let mid = &ab[row_c..][..aw];
+        let bot = &ab[row_p..][..aw];
+        let total_shift = SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS;
+        for (j, sample) in output.iter_mut().enumerate() {
+            let sum = if pass == 0 {
+                let weighted = |row: &[i64]| {
+                    5 * (row[j] + row[j + 2]) + 6 * row[j + 1]
                 };
-                (cross(&a_arr), cross(&b_arr))
+                if i % 2 == 1 { weighted(mid) } else { weighted(top) + weighted(bot) }
+            } else {
+                let cross = mid[j] + mid[j + 1] + mid[j + 2] + top[j + 1] + bot[j + 1];
+                let corners = top[j] + top[j + 2] + bot[j] + bot[j + 2];
+                4 * cross + 3 * corners
             };
-            // av1-spec p.332 line 18382: v = a * UpscaledCdefFrame[..] + b.
-            let px = geom.x as i32 + j as i32;
-            let u = i64::from(src_view.cdef_at(px, py));
-            let v = a_sum * u + b_sum;
-            // av1-spec p.332 line 18383: F = Round2(v, SGR_BITS + shift -
-            //                                            RST_BITS).
-            let total_shift = SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS;
-            f[i * w + j] = round2_i64(v, total_shift) as i32;
+            let a = sum & ((1 << B_SHIFT) - 1);
+            let b = sum >> B_SHIFT;
+            *sample = round2_i64(a * i64::from(*sample) + b, total_shift) as i32;
         }
     }
     f
@@ -954,6 +917,28 @@ pub fn wiener_filter<P: Sample>(
     wiener_filter_src(ctx, &src, lr, 0, plane, geom);
 }
 
+/// §7.17.4: pair symmetric taps before multiplying. The stride is
+/// one sample horizontally and one row vertically.
+#[inline(always)]
+fn wiener_row<P: Sample>(
+    src: &[i32],
+    stride: usize,
+    filter: &[i32; 7],
+    shift: u32,
+    lo: i32,
+    hi: i32,
+    dst: &mut [P],
+) {
+    let [a, b, c, d, e, f, g] = std::array::from_fn(|k| &src[k * stride..][..dst.len()]);
+    for (i, out) in dst.iter_mut().enumerate() {
+        let sum = filter[0] * (a[i] + g[i])
+            + filter[1] * (b[i] + f[i])
+            + filter[2] * (c[i] + e[i])
+            + filter[3] * d[i];
+        *out = P::narrow(clip3(lo, hi, round2_i32(sum, shift)));
+    }
+}
+
 /// [`wiener_filter`] from an [`LrSource`] into one plane buffer that
 /// may be a row window of the plane (`out_row0` = the plane row at
 /// `lr.samples[ 0 ]`).
@@ -989,35 +974,16 @@ pub(crate) fn wiener_filter_src<S: LrSource, P: Sample>(
     let limit = (1i32 << (bit_depth + 1 + FILTER_BITS as i32 - inter_round0 as i32)) - 1;
     let h = geom.h as usize;
     let w = geom.w as usize;
-    // av1-spec p.333 lines 18447-18455: horizontal pass into
-    // `intermediate[h + 6][w]`. r464: the `(h + 6) × (w + 6)` source
-    // window is fetched once through §7.17.6 and the 7 taps read it.
-    let sw = w + 6;
-    let mut window = vec![0i32; (h + 6) * sw];
-    for (r, row) in window.chunks_mut(sw).enumerate() {
-        let sy = geom.y as i32 + r as i32 - 3;
-        src.source_row(geom.x as i32 - 3, sy, geom, row);
-    }
     if w == 0 || h == 0 {
         return;
     }
-    // r487 — both passes accumulate tap by tap across a whole row
-    // (fixed tap count outside, samples inside), so each tap is one
-    // multiply-add over the row with no per-sample branch; the sums
-    // are the §7.17.4 sums in a different order.
+    // Only the filtered rows are reused by the vertical pass.
+    let mut row = vec![0i32; w + 6];
     let mut intermediate = vec![0i32; (h + 6) * w];
-    for (wrow, out) in window
-        .chunks_exact(sw)
-        .zip(intermediate.chunks_exact_mut(w))
-    {
-        for (t, &hcoef) in hfilter.iter().enumerate() {
-            for (o, &sample) in out.iter_mut().zip(&wrow[t..t + w]) {
-                *o += hcoef * sample;
-            }
-        }
-        for o in out.iter_mut() {
-            *o = clip3(-offset, limit - offset, round2_i32(*o, inter_round0));
-        }
+    for (r, out) in intermediate.chunks_exact_mut(w).enumerate() {
+        let sy = geom.y as i32 + r as i32 - 3;
+        src.source_row(geom.x as i32 - 3, sy, geom, &mut row);
+        wiener_row(&row, 1, &hfilter, inter_round0, -offset, limit - offset, out);
     }
     let max_sample = (1i32 << bit_depth) - 1;
     let lr_cols = lr.cols as i32;
@@ -1026,24 +992,22 @@ pub(crate) fn wiener_filter_src<S: LrSource, P: Sample>(
     let x0 = geom.x as i32;
     let c_lo = (-x0).clamp(0, w as i32) as usize;
     let c_hi = (lr_cols - x0).clamp(c_lo as i32, w as i32) as usize;
-    let mut acc = vec![0i32; w];
     for r in 0..h {
         let dst_y = geom.y as i32 + r as i32 - out_row0;
         if dst_y < 0 || dst_y >= lr_rows || c_lo == c_hi {
             continue;
         }
-        acc.fill(0);
-        for (t, &vcoef) in vfilter.iter().enumerate() {
-            let row = &intermediate[(r + t) * w..(r + t + 1) * w];
-            for (a, &sample) in acc.iter_mut().zip(row) {
-                *a += vcoef * sample;
-            }
-        }
         let d0 = (dst_y as usize) * (lr.cols as usize) + (x0 + c_lo as i32) as usize;
         let dst = &mut lr.samples[d0..d0 + (c_hi - c_lo)];
-        for (d, &a) in dst.iter_mut().zip(&acc[c_lo..c_hi]) {
-            *d = P::narrow(clip3(0, max_sample, round2_i32(a, inter_round1)));
-        }
+        wiener_row(
+            &intermediate[r * w + c_lo..],
+            w,
+            &vfilter,
+            inter_round1,
+            0,
+            max_sample,
+            dst,
+        );
     }
 }
 
@@ -1093,6 +1057,11 @@ pub(crate) trait LrSource {
     /// `UpscaledCdefFrame[ plane ][ y ][ x ]` for a position inside
     /// the plane (`0` outside — the kernels never write there).
     fn cdef_at(&self, x: i32, y: i32) -> i32;
+    fn cdef_row(&self, x: i32, y: i32, out: &mut [i32]) {
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = self.cdef_at(x + i as i32, y);
+        }
+    }
     /// `out[ k ] = source( x0 + k, y )`.
     fn source_row(&self, x0: i32, y: i32, geom: &LrBlockGeometry, out: &mut [i32]) {
         for (k, o) in out.iter_mut().enumerate() {
@@ -1193,12 +1162,40 @@ impl<P: Sample> LrSource for StripeSource<'_, P> {
             .map_or(0, |v| v.widen())
     }
 
+    #[inline(always)]
+    fn cdef_row(&self, x: i32, y: i32, out: &mut [i32]) {
+        if (0..=self.plane_end_y).contains(&y) && y >= self.cdef_row0
+            && x >= 0 && x as usize + out.len() <= (self.plane_end_x + 1) as usize
+        {
+            let k = (y - self.cdef_row0) as usize * self.cols + x as usize;
+            if let Some(row) = self.cdef.get(k..k + out.len()) {
+                for (d, &s) in out.iter_mut().zip(row) {
+                    *d = s.widen();
+                }
+                return;
+            }
+        }
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = self.cdef_at(x + i as i32, y);
+        }
+    }
+
     fn source_row(&self, x0: i32, y: i32, geom: &LrBlockGeometry, out: &mut [i32]) {
         let row = self.row(y, geom);
-        let end_x = geom.plane_end_x.max(0).min(self.cols as i32 - 1);
-        for (k, o) in out.iter_mut().enumerate() {
-            let x = (x0 + k as i32).clamp(0, end_x) as usize;
-            *o = row[x].widen();
+        // Clamp the two skirts once, leaving a contiguous widening loop.
+        let width = self.cols.min(geom.plane_end_x.max(0) as usize + 1);
+        let start = (x0.max(0) as usize).min(width);
+        let pad = (x0.saturating_neg().max(0) as usize).min(out.len());
+        let (left, tail) = out.split_at_mut(pad);
+        let (body, right) = tail.split_at_mut((width - start).min(tail.len()));
+        if !left.is_empty() {
+            left.fill(row[0].widen());
+        }
+        for (dst, &sample) in body.iter_mut().zip(&row[start..width]) {
+            *dst = sample.widen();
+        }
+        if !right.is_empty() {
+            right.fill(row[width - 1].widen());
         }
     }
 }
@@ -1787,6 +1784,180 @@ mod tests {
             std::slice::from_mut(&mut lr_buf),
         );
         assert!(lr_buf.samples.iter().all(|&v| v == 175));
+    }
+
+    #[test]
+    fn wiener_rows_match_seven_taps() {
+        for depth in [8, 10, 12] {
+            let max = (1i32 << depth) - 1;
+            let scale = 1 << (7 - inter_round0(depth));
+            let offset = (max + 1) * scale / 2;
+            for (stride, shift, lo, hi, mul) in [
+                (1, inter_round0(depth), -offset, 3 * offset - 1, 1),
+                (19, inter_round1(depth), 0, max, scale),
+            ] {
+                let src: [i32; 7 * 19] = std::array::from_fn(|i| {
+                    (((i * 73 ^ i * i * 101) as i32) & max) * mul
+                });
+                for taps in [WIENER_TAPS_MIN, WIENER_TAPS_MAX, [0, -19, 42]] {
+                    let filter = wiener_coefficients(&taps);
+                    let mut out = [0i32; 17];
+                    wiener_row(&src, stride, &filter, shift, lo, hi, &mut out);
+                    for (i, &value) in out.iter().enumerate() {
+                        let sum = (0..7).map(|k| filter[k] * src[i + k * stride]).sum();
+                        assert_eq!(value, round2_i32(sum, shift).clamp(lo, hi));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn sgr_odd_height_matches_direct_clamped_windows_at_12_bits() {
+        let geom = LrBlockGeometry {
+            unit_row: 0, unit_col: 0, x: 0, y: 0, w: 5, h: 5,
+            stripe_start_y: -8, stripe_end_y: 55, plane_end_x: 4, plane_end_y: 4,
+        };
+        let cdef: [u16; 25] = std::array::from_fn(|i| {
+            let (x, y) = (i % 5, i / 5);
+            4030 + ((17 * x + 7 * y + 5 * x * y) % 63) as u16
+        });
+        let src = StripeSource {
+            cdef: &cdef, cdef_row0: 0, cols: 5, above: None, below: None,
+            plane_end_x: 4, plane_end_y: 4,
+        };
+        // §7.17.3: sum every 5×5 or 3×3 window independently with
+        // repeated boundary samples before weighting the neighbours.
+        assert_eq!(box_filter_src(&src, &geom, 12, 2, 12, 0), [
+            64751, 64855, 64944, 64957, 64889, 64777, 64908, 65030, 64998, 65005,
+            64819, 64965, 64928, 65024, 65128, 64879, 65022, 64987, 65105, 65073,
+            64926, 64912, 65015, 64962, 65172,
+        ]);
+        assert_eq!(box_filter_src(&src, &geom, 12, 1, 4, 1), [
+            64584, 64774, 64958, 65076, 64770, 64680, 64848, 65093, 64835, 64949,
+            64762, 64949, 64745, 64994, 65169, 64828, 65001, 64888, 65145, 64992,
+            64859, 64798, 64929, 64875, 65144,
+        ]);
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn sgr_weights_match_separate_sums_on_flat_and_high_contrast_rows() {
+        let geom = LrBlockGeometry {
+            unit_row: 0, unit_col: 0, x: 0, y: 0, w: 13, h: 7,
+            stripe_start_y: -8, stripe_end_y: 55, plane_end_x: 12, plane_end_y: 6,
+        };
+        for depth in [8, 10, 12] {
+            let max = (1u16 << depth) - 1;
+            let pixels: [u16; 13 * 7] = std::array::from_fn(|i| match i % 13 {
+                0..=3 => max,
+                4..=9 => if i % 2 == 0 { 0 } else { max },
+                _ => max - (((i * 17 % 37) as u16) << (depth - 8)),
+            });
+            let src = StripeSource {
+                cdef: &pixels, cdef_row0: 0, cols: 13, above: None, below: None,
+                plane_end_x: 12, plane_end_y: 6,
+            };
+            for [r0, e0, r1, e1] in SGR_PARAMS {
+                for (pass, r, eps) in [(0, r0, e0), (1, r1, e1)] {
+                    if r == 0 { continue; }
+                    let got = box_filter_src(&src, &geom, depth, r, eps, pass);
+                    let n = i64::from((2 * r + 1).pow(2));
+                    let den = n * n * i64::from(eps);
+                    let scale = (1_048_576 + den / 2) / den;
+                    let unit = 1i64 << (depth - 8);
+                    for y in 0..7i32 {
+                        for x in 0..13i32 {
+                            let (mut a, mut b, mut weights) = (0i64, 0i64, 0i64);
+                            for dy in -1..=1i32 {
+                                for dx in -1..=1i32 {
+                                    let weight = if pass == 0 {
+                                        if (y + dy) % 2 == 0 { continue; }
+                                        if dx == 0 { 6 } else { 5 }
+                                    } else if dx == 0 || dy == 0 { 4 } else { 3 };
+                                    let (mut total, mut sq) = (0i64, 0i64);
+                                    for yy in y + dy - r..=y + dy + r {
+                                        for xx in x + dx - r..=x + dx + r {
+                                            let pos = yy.clamp(0, 6) * 13 + xx.clamp(0, 12);
+                                            let p = i64::from(pixels[pos as usize]);
+                                            total += p;
+                                            sq += p * p;
+                                        }
+                                    }
+                                    let d = (total + unit / 2) / unit;
+                                    let var = (n * ((sq + unit * unit / 2) / (unit * unit)) - d*d).max(0);
+                                    let z = (var * scale + 524_288) / 1_048_576;
+                                    let slope = match z {
+                                        0 => 1,
+                                        1..=254 => (256*z + z/2) / (z + 1),
+                                        _ => 256,
+                                    };
+                                    let mean = ((256 - slope) * total * ((4096 + n/2) / n) + 2048) / 4096;
+                                    a += weight * slope;
+                                    b += weight * mean;
+                                    weights += weight;
+                                }
+                            }
+                            let pos = (y * 13 + x) as usize;
+                            let v = a * i64::from(pixels[pos]) + b;
+                            let denom = weights * 16;
+                            assert_eq!(i64::from(got[pos]), (v + denom/2) / denom, "{depth} {r} {eps} {x} {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "decoder")]
+    #[test]
+    fn sgr_windows_match_fresh_subrects() {
+        // Padded rows, a pre-CDEF top skirt and a short final stripe.
+        let geom = LrBlockGeometry {
+            unit_row: 1,
+            unit_col: 0,
+            x: 0,
+            y: 56,
+            w: 17,
+            h: 7,
+            stripe_start_y: 56,
+            stripe_end_y: 119,
+            plane_end_x: 16,
+            plane_end_y: 62,
+        };
+        for depth in [8, 10, 12] {
+            let cdef: [u16; 19 * 7] = std::array::from_fn(|i| {
+                (238 + ((i * 37 + i * i * 13) % 17) as u16) << (depth - 8)
+            });
+            let above = [241u16 << (depth - 8); 38];
+            let src = StripeSource {
+                cdef: &cdef,
+                cdef_row0: 56,
+                cols: 19,
+                above: Some(&above),
+                below: None,
+                plane_end_x: geom.plane_end_x,
+                plane_end_y: geom.plane_end_y,
+            };
+            for (pass, r, eps) in [(0, 2, 12), (1, 1, 4)] {
+                let full = box_filter_src(&src, &geom, depth, r, eps, pass);
+                for y in 0..geom.h {
+                    for x in 0..geom.w {
+                        // Restart both sums while preserving pass-0 row parity.
+                        let sub = LrBlockGeometry {
+                            x,
+                            y: geom.y + (y & !1),
+                            w: 1,
+                            h: 1 + y % 2,
+                            ..geom
+                        };
+                        let fresh = box_filter_src(&src, &sub, depth, r, eps, pass);
+                        assert_eq!(full[(y * geom.w + x) as usize], fresh[(y % 2) as usize]);
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "decoder")]
