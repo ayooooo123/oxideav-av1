@@ -945,27 +945,66 @@ fn convolve_unscaled<R: RefSample>(
     // When neither shift discards precision, scale straight into the
     // prediction, retaining the fractional bits needed for a later blend.
     let sx = x0 + 3;
-    if phase_x == 0
-        && phase_y == 0
-        && sx >= 0
-        && sx + w as i32 - 1 <= last_x
-        && (1..=FILTER_BITS).contains(&inter_round0)
-        && (1..=2 * FILTER_BITS - inter_round0).contains(&inter_round1)
-    {
-        let post = 2 * FILTER_BITS - inter_round0 - inter_round1;
-        for (r, dst) in pred[..w * h].chunks_exact_mut(w).enumerate() {
-            let ry = clip3_i32(0, last_y, y0 + 3 + r as i32) as usize;
-            let base = ry * ref_stride + sx as usize;
-            for (d, &s) in dst.iter_mut().zip(&ref_plane[base..base + w]) {
-                *d = i32::from(s.wide()) << post;
-            }
-        }
-        return;
-    }
     let kx = &h_kernels[phase_x];
     let ky = &v_kernels[phase_y];
     let span = w + 7;
     let interior_x = x0 >= 0 && x0 + span as i32 - 1 <= last_x;
+    if phase_x == 0
+        && sx >= 0
+        && sx + w as i32 - 1 <= last_x
+        && (1..=FILTER_BITS).contains(&inter_round0)
+    {
+        let row = |r: usize| {
+            let ry = clip3_i32(0, last_y, y0 + r as i32) as usize;
+            let base = ry * ref_stride + sx as usize;
+            &ref_plane[base..base + w]
+        };
+        if phase_y == 0 && (1..=2 * FILTER_BITS - inter_round0).contains(&inter_round1) {
+            let post = 2 * FILTER_BITS - inter_round0 - inter_round1;
+            for (r, dst) in pred[..w * h].chunks_exact_mut(w).enumerate() {
+                for (d, &s) in dst.iter_mut().zip(row(r + 3)) {
+                    *d = i32::from(s.wide()) << post;
+                }
+            }
+            return;
+        }
+        // Horizontal filtering is an exact left shift. Fold it into the
+        // vertical rounding instead of writing and reloading h + 7 rows.
+        if (FILTER_BITS..=11).contains(&inter_round1) {
+            let shift = inter_round1 + inter_round0 - FILTER_BITS;
+            for (r, dst) in pred[..w * h].chunks_exact_mut(w).enumerate() {
+                dst.fill(1 << (shift - 1));
+                for (t, &k) in ky.iter().enumerate() {
+                    if k != 0 {
+                        for (d, &s) in dst.iter_mut().zip(row(r + t)) {
+                            *d += k * i32::from(s.wide());
+                        }
+                    }
+                }
+                for d in dst {
+                    *d >>= shift;
+                }
+            }
+            return;
+        }
+    }
+    if phase_y == 0 && interior_x && (FILTER_BITS..=11).contains(&inter_round1) {
+        // Keep both roundings. In a compound prediction the second is
+        // an identity, including for negative filter overshoots.
+        let shift = inter_round1 - FILTER_BITS;
+        for (r, dst) in pred[..w * h].chunks_exact_mut(w).enumerate() {
+            let ry = clip3_i32(0, last_y, y0 + 3 + r as i32) as usize;
+            let base = ry * ref_stride + x0 as usize;
+            let row = &ref_plane[base..base + span];
+            convolve_row(phase_x, kx, row, dst, inter_round0);
+            if shift != 0 {
+                for d in dst {
+                    *d = (*d + (1 << (shift - 1))) >> shift;
+                }
+            }
+        }
+        return;
+    }
     CONVOLVE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let (intermediate, edge_row) = &mut *scratch;
@@ -7205,7 +7244,7 @@ pub struct GridObmcContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn obmc_dispatch_leaf(
     grid: &InterModeInfoGrid<'_>,
-    oc: &GridObmcContext<'_>,
+    (avail_u, avail_l): (bool, bool),
     ref_frame_idx: &[u8],
     planes: &mut [PlaneReconContext<'_>],
     mi_row: usize,
@@ -7234,9 +7273,6 @@ fn obmc_dispatch_leaf(
         ref_frame: block_ref_frame as u8,
         mv: [grid.mvs[origin * 4], grid.mvs[origin * 4 + 1]],
     };
-
-    let avail_u = oc.avail_u[origin] != 0;
-    let avail_l = oc.avail_l[origin] != 0;
 
     // §7.11.3.4: the HORIZONTAL (`intermediate[][]`) pass reads
     // `InterpFilters[ candRow ][ candCol ][ 1 ]` (grid slot 1) and the
@@ -7645,6 +7681,7 @@ pub fn reconstruct_inter_frame(
                 0,
                 grid.mi_rows,
                 grid.mi_cols,
+                None,
             )?;
         }
     }
@@ -7680,6 +7717,7 @@ pub(crate) fn reconstruct_inter_leaf_at(
     origin_col: usize,
     frame_mi_rows: u32,
     frame_mi_cols: u32,
+    tile_obmc: Option<(bool, bool)>,
 ) -> Result<(), crate::Error> {
     let mi_rows = grid.mi_rows as usize;
     let mi_cols = grid.mi_cols as usize;
@@ -8083,13 +8121,15 @@ pub(crate) fn reconstruct_inter_leaf_at(
     // no `someUseIntra` sub-block split (OBMC blocks are >= 8×8 luma
     // by the §5.11.27 `use_obmc` eligibility, so the §5.11.33 chroma
     // intra-neighbour split does not arise for them).
-    if leaf_warp.is_none()
-        && let Some(oc) = grid.obmc.as_ref()
-        && oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC
-    {
+    let obmc = tile_obmc.or_else(|| {
+        let oc = grid.obmc.as_ref()?;
+        (oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC)
+            .then(|| (oc.avail_u[origin] != 0, oc.avail_l[origin] != 0))
+    });
+    if leaf_warp.is_none() && let Some(available) = obmc {
         obmc_dispatch_leaf(
             grid,
-            oc,
+            available,
             ref_frame_idx,
             planes,
             mi_row,
@@ -8759,6 +8799,38 @@ mod tests {
                 );
                 assert_eq!(&got[..16], want.as_slice());
                 assert_eq!(got[16], -1);
+            }
+        }
+    }
+
+    #[test]
+    fn one_axis_predictions_keep_both_roundings() {
+        for depth in [8, 10, 12] {
+            let peak = (1u16 << depth) - 1;
+            let plane: [u16; 16 * 9] = core::array::from_fn(|i| match (i * 53) % 17 {
+                0..=6 => peak,
+                7..=10 => (i as u16 * 31) & peak,
+                _ => 0,
+            });
+            for compound in [true, false] {
+                let rv = rounding_variables(depth, compound).unwrap();
+                let (r0, r1) = (rv.inter_round0, rv.inter_round1);
+                for phase in 1..16 {
+                    let frac = phase << 6;
+                    for (x, y) in [(3072 + frac, -1024), (8192, 3072 + frac)] {
+                        let mut dst = [i32::MIN; 65];
+                        block_inter_prediction(
+                            0, 0, 0, &plane, 16, 16, 9, x, y, 1024, 1024, 8, 8, 2, 2, r0, r1,
+                            &mut dst,
+                        )
+                        .unwrap();
+                        let want = literal_block_inter_prediction(
+                            &plane, 16, 16, 9, x, y, 1024, 1024, 8, 8, 2, 2, r0, r1,
+                        );
+                        assert_eq!(&dst[..64], want);
+                        assert_eq!(dst[64], i32::MIN);
+                    }
+                }
             }
         }
     }
