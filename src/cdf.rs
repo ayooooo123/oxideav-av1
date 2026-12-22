@@ -14508,12 +14508,6 @@ impl PartitionWalker {
         if self.enable_intra_edge_filter != other.enable_intra_edge_filter {
             out.push("enable_intra_edge_filter");
         }
-        if self.walk_avail_u != other.walk_avail_u {
-            out.push("walk_avail_u");
-        }
-        if self.walk_avail_l != other.walk_avail_l {
-            out.push("walk_avail_l");
-        }
         if !pal_eq_i32(&self.local_warp_params, &other.local_warp_params) {
             out.push("local_warp_params");
         }
@@ -16284,10 +16278,8 @@ pub struct PartitionWalker {
     /// (the unfiltered/un-upsampled path) on a freshly constructed
     /// walker.
     enable_intra_edge_filter: bool,
-    /// r481 — syntax-only walk: every symbol is read and every
-    /// mode-info / context grid stamped exactly as in the full walk
-    /// (AV1 parsing never reads a reconstructed sample), but no sample
-    /// is predicted or reconstructed. The frame-parallel decoder runs
+    /// Read every symbol and preserve all syntax contexts, but omit
+    /// the pixel prediction grids and samples. The frame-parallel decoder runs
     /// it ahead of the full walk so that a later frame's walk (which
     /// needs this frame's §7.20 CDFs, §7.19 motion field and segment
     /// ids) can start before this frame's samples exist.
@@ -16324,20 +16316,10 @@ pub struct PartitionWalker {
     leaf_i32_scratch: Vec<i32>,
     #[cfg(feature = "decoder")]
     warp_cands_scratch: Vec<crate::inter_pred::WarpSampleCand>,
-    /// Whether `residual()` readouts carry each transform block's
-    /// residual (the API's default); the frame decoder turns it off.
+    /// Public walkers expose ordered block and residual readouts.
+    /// The frame driver consumes only their effects on the picture.
     #[cfg(feature = "decoder")]
-    keep_residual_readouts: bool,
-    /// §5.11.18 per-cell `AvailU` (`is_inside( MiRow - 1, MiCol )`,
-    /// av1-spec line 3915) for the current tile geometry — rebuilt at
-    /// [`Self::begin_tile`] (and at construction) and consumed by the
-    /// in-walk §5.11.33 OBMC dispatch
-    /// ([`Self::predict_inter_leaf_from_walk`]'s
-    /// [`crate::GridObmcContext`] view).
-    walk_avail_u: Vec<u8>,
-    /// §5.11.18 per-cell `AvailL` (`is_inside( MiRow, MiCol - 1 )`,
-    /// av1-spec line 3916) — sibling of [`Self::walk_avail_u`].
-    walk_avail_l: Vec<u8>,
+    keep_readouts: bool,
     /// §7.11.3.8 `LocalWarpParams[ 0..6 ]` per cell — stamped at a
     /// `WARPED_CAUSAL` leaf's origin by the §5.11.5 inter arm (the
     /// §7.10.4 sample list + §7.11.3.8 least-squares fit run at the
@@ -17428,18 +17410,6 @@ impl PartitionWalker {
         let mut block_decoded: Vec<u8> = Vec::new();
         block_decoded.try_reserve_exact(bd_len).ok()?;
         block_decoded.resize(bd_len, 0);
-        // §5.11.18 per-cell `AvailU` / `AvailL` for the construction
-        // geometry (rebuilt on every [`Self::begin_tile`]).
-        let mut walk_avail_u: Vec<u8> = Vec::new();
-        walk_avail_u.try_reserve_exact(area).ok()?;
-        let mut walk_avail_l: Vec<u8> = Vec::new();
-        walk_avail_l.try_reserve_exact(area).ok()?;
-        for r in 0..mi_rows {
-            for c in 0..mi_cols {
-                walk_avail_u.push(u8::from(geometry.is_inside(r as i32 - 1, c as i32)));
-                walk_avail_l.push(u8::from(geometry.is_inside(r as i32, c as i32 - 1)));
-            }
-        }
         Some(Self {
             mi_rows,
             mi_cols,
@@ -17466,9 +17436,7 @@ impl PartitionWalker {
             #[cfg(feature = "decoder")]
             warp_cands_scratch: Vec::new(),
             #[cfg(feature = "decoder")]
-            keep_residual_readouts: true,
-            walk_avail_u,
-            walk_avail_l,
+            keep_readouts: true,
             // r464 — materialised lazily by the first WARPED_CAUSAL
             // stamp (`ensure_local_warp_params`): 24 bytes per mi, 18
             // MB of zeros per walker at 12 MP that an intra frame
@@ -17600,9 +17568,7 @@ impl PartitionWalker {
             leaf_u16_scratch: Vec::new(),
             leaf_i32_scratch: Vec::new(),
             warp_cands_scratch: Vec::new(),
-            keep_residual_readouts: false,
-            walk_avail_u: Vec::new(),
-            walk_avail_l: Vec::new(),
+            keep_readouts: false,
             local_warp_params: Vec::new(),
             local_warp_valid: Vec::new(),
             mi_sizes,
@@ -20683,9 +20649,17 @@ impl PartitionWalker {
         // plane contexts borrow the `CurrFrame` planes mutably (the
         // §7.11.3.1 process writes its prediction straight into them).
         {
-            if self.walk_avail_u.len() < cells || self.walk_avail_l.len() < cells {
+            if self.motion_modes.len() < cells {
                 return Err(crate::Error::PartitionWalkOutOfRange);
             }
+            // §5.11.18: only an OBMC leaf reads AvailU/L, at its origin.
+            // The walker has the current tile bounds even for serial tiles
+            // whose top and left edges are inside the frame.
+            let origin = mi_row as usize * mi_cols as usize + mi_col as usize;
+            let obmc = (self.motion_modes[origin] == MOTION_MODE_OBMC).then(|| {
+                let (r, c) = (mi_row as i32, mi_col as i32);
+                (self.geometry.is_inside(r - 1, c), self.geometry.is_inside(r, c - 1))
+            });
             let grid = crate::InterModeInfoGrid {
                 mi_sizes: &self.mi_sizes,
                 is_inters: &self.is_inters,
@@ -20721,11 +20695,7 @@ impl PartitionWalker {
                     force_integer_mv: ctx.force_integer_mv,
                     is_scaled: &is_scaled_by_ref,
                 }),
-                obmc: Some(crate::GridObmcContext {
-                    motion_modes: &self.motion_modes,
-                    avail_u: &self.walk_avail_u,
-                    avail_l: &self.walk_avail_l,
-                }),
+                obmc: None,
             };
             let mut scratch_iter = self.curr_frame.iter_mut();
             let (s0, s1, s2) = (
@@ -20783,6 +20753,7 @@ impl PartitionWalker {
                 self.lr_origin.1 as usize,
                 self.frame_mi_dims.0,
                 self.frame_mi_dims.1,
+                obmc,
             )?;
         }
 
@@ -22531,10 +22502,9 @@ impl PartitionWalker {
     }
 
     #[cfg(feature = "decoder")]
-    /// r481 — stop `residual()` readouts from carrying each transform
-    /// block's residual (the frame decoder reads none of them).
-    pub(crate) fn set_keep_residual_readouts(&mut self, on: bool) {
-        self.keep_residual_readouts = on;
+    /// The frame decoder never requests leaf or residual readouts.
+    pub(crate) fn set_keep_readouts(&mut self, on: bool) {
+        self.keep_readouts = on;
     }
 
     #[cfg(feature = "decoder")]
@@ -23687,9 +23657,15 @@ impl PartitionWalker {
         let area = (self.mi_rows as usize) * (self.mi_cols as usize);
         self.mvs.resize(area * 4, 0);
         self.interp_filters.resize(area * 2, EIGHTTAP);
-        self.motion_modes.resize(area, MOTION_MODE_SIMPLE);
         self.comp_group_idxs.resize(area, 0);
         self.compound_idxs.resize(area, 1);
+        // Neighbour symbols depend on both indices above, even in
+        // the syntax pass. Only reconstruction reads the blend data.
+        #[cfg(feature = "decoder")]
+        if self.parse_only {
+            return;
+        }
+        self.motion_modes.resize(area, MOTION_MODE_SIMPLE);
         self.compound_types
             .resize(area, crate::inter_pred::COMPOUND_AVERAGE);
         self.compound_wedge_indices.resize(area, 0);
@@ -24681,35 +24657,6 @@ impl PartitionWalker {
         self.clear_txb_left_context();
         self.current_delta_lf = [0; FRAME_LF_COUNT];
         self.reset_lr_refs();
-        // §5.11.18 per-cell `AvailU` / `AvailL` follow the tile
-        // geometry (`is_inside` is tile-relative) — rebuild for the
-        // in-walk §5.11.33 OBMC dispatch.
-        // r481 — row-slice fills: `is_inside( r - 1, c )` holds exactly
-        // for `r - 1` in the tile's rows and `c` in its columns,
-        // `is_inside( r, c - 1 )` for `r` in its rows and `c - 1` in
-        // its columns.
-        let (rows, cols) = (self.mi_rows as usize, self.mi_cols as usize);
-        let g = self.geometry;
-        self.walk_avail_u.clear();
-        self.walk_avail_u.resize(rows * cols, 0);
-        self.walk_avail_l.clear();
-        self.walk_avail_l.resize(rows * cols, 0);
-        let (cs, ce) = (
-            (g.mi_col_start as usize).min(cols),
-            (g.mi_col_end as usize).min(cols),
-        );
-        let (ls, le) = (
-            (g.mi_col_start as usize + 1).min(cols),
-            (g.mi_col_end as usize + 1).min(cols),
-        );
-        for r in (g.mi_row_start as usize).min(rows)..(g.mi_row_end as usize).min(rows) {
-            if r + 1 < rows && cs < ce {
-                self.walk_avail_u[(r + 1) * cols + cs..(r + 1) * cols + ce].fill(1);
-            }
-            if ls < le {
-                self.walk_avail_l[r * cols + ls..r * cols + le].fill(1);
-            }
-        }
     }
 
     /// §8.3.2 `all_zero` ctx (av1-spec p.370-371) — the
@@ -25011,11 +24958,13 @@ impl PartitionWalker {
     /// portion of their footprint.
     fn decode_block(&mut self, r: u32, c: u32, sub_size: usize) {
         debug_assert!(sub_size < BLOCK_SIZES, "leaf sub_size must be valid");
-        self.blocks.push(DecodedBlockRecord {
-            mi_row: r,
-            mi_col: c,
-            sub_size,
-        });
+        if self.keep_readouts {
+            self.blocks.push(DecodedBlockRecord {
+                mi_row: r,
+                mi_col: c,
+                sub_size,
+            });
+        }
         let bw4 = NUM_4X4_BLOCKS_WIDE[sub_size] as u32;
         let bh4 = NUM_4X4_BLOCKS_HIGH[sub_size] as u32;
         for dr in 0..bh4 {
@@ -29374,107 +29323,22 @@ impl PartitionWalker {
             interp_filter.interp_filter,
         );
 
-        // §5.11.27 / §5.11.28 / §5.11.29 side-data grid stamp: write the
-        // already-resolved `motion_mode` / inter-intra blend triple /
-        // compound combine descriptor over the block's `bh4 * bw4`
-        // footprint so the §5.11.33 frame walk
-        // ([`Self::reconstruct_inter_frame_into_curr_frame`]) can read
-        // each leaf's origin cell back out and dispatch the compound /
-        // inter-intra / warped arms automatically (the single-ref
-        // translational arm already reads `ref_frames` / `mvs` /
-        // `interp_filters`). The `Option` per-symbol fields collapse to
-        // the pre-fill default on their closed arms (`None` ⇒ `0`),
-        // which the §5.11.33 walk's leaf-gate never reads on a cell
-        // whose `compound_type` / `RefFrame[1]` selects a different arm.
-        let comp_type = compound_type.compound_type;
-        let comp_wedge_index = compound_type.wedge_index.unwrap_or(0);
-        let comp_wedge_sign = compound_type.wedge_sign.unwrap_or(0);
-        let comp_mask_type = compound_type.mask_type.unwrap_or(0);
-        let ii_mode = interintra.interintra_mode.unwrap_or(0);
-        let ii_wedge = interintra.wedge_interintra.unwrap_or(0);
-        let ii_wedge_index = interintra.wedge_index.unwrap_or(0);
-        self.ensure_inter_grids();
-        let (mr, mc) = (self.mi_rows, self.mi_cols);
-        stamp_rect(
-            &mut self.motion_modes,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [motion_mode],
-        );
-        stamp_rect(
-            &mut self.compound_types,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [comp_type],
-        );
-        stamp_rect(
-            &mut self.compound_wedge_indices,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [comp_wedge_index],
-        );
-        stamp_rect(
-            &mut self.compound_wedge_signs,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [comp_wedge_sign],
-        );
-        stamp_rect(
-            &mut self.compound_mask_types,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [comp_mask_type],
-        );
-        stamp_rect(
-            &mut self.interintra_modes,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [ii_mode],
-        );
-        stamp_rect(
-            &mut self.wedge_interintras,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [ii_wedge],
-        );
-        stamp_rect(
-            &mut self.interintra_wedge_indices,
-            mr,
-            mc,
-            mi_row,
-            mi_col,
-            bh4,
-            bw4,
-            [ii_wedge_index],
-        );
+        // §5.11.27–29: the descriptor returned below is also needed on
+        // the syntax pass, but only prediction reads its per-cell copies.
+        if !self.parse_only {
+            let (mr, mc) = (self.mi_rows, self.mi_cols);
+            let stamp = |grid: &mut [u8], value| {
+                stamp_rect(grid, mr, mc, mi_row, mi_col, bh4, bw4, [value]);
+            };
+            stamp(&mut self.motion_modes, motion_mode);
+            stamp(&mut self.compound_types, compound_type.compound_type);
+            stamp(&mut self.compound_wedge_indices, compound_type.wedge_index.unwrap_or(0));
+            stamp(&mut self.compound_wedge_signs, compound_type.wedge_sign.unwrap_or(0));
+            stamp(&mut self.compound_mask_types, compound_type.mask_type.unwrap_or(0));
+            stamp(&mut self.interintra_modes, interintra.interintra_mode.unwrap_or(0));
+            stamp(&mut self.wedge_interintras, interintra.wedge_interintra.unwrap_or(0));
+            stamp(&mut self.interintra_wedge_indices, interintra.wedge_index.unwrap_or(0));
+        }
 
         Ok(DecodedInterBlockModeInfo {
             mi_row,
@@ -36179,7 +36043,7 @@ impl PartitionWalker {
                         sub_y,
                     );
                     if let Some(r) = readout.as_deref_mut() {
-                        r.residuals.push(self.keep_residual_readouts.then(|| residual.clone()));
+                        r.residuals.push(self.keep_readouts.then(|| residual.clone()));
                     }
                     self.tx_residual_scratch = residual;
                 } else if let Some(r) = readout {
