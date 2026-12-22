@@ -7,7 +7,7 @@
 use oxideav_av1::ivf::IvfReader;
 use oxideav_av1::registry::{CODEC_ID_STR, make_decoder};
 use oxideav_core::{
-    CodecId, CodecParameters, Decoder, Error, ExecutionContext, Frame, Packet, PixelFormat,
+    CodecId, CodecParameters, DecodedFrame, Decoder, Error, ExecutionContext, Frame, Packet, PixelFormat,
     TimeBase,
 };
 
@@ -173,6 +173,75 @@ fn deterministic_frame_thread_stress_matches_every_serial_picture() {
 }
 
 #[test]
+fn completed_pictures_survive_slot_reuse_reset_and_decoder_drop() {
+    let inputs = corpus();
+    for name in [
+        "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF",
+        "R427_SELF_GOP_64X64_Q60_10BIT_420_IVF",
+        "FILM_GRAIN_GOP_176X144_IVF",
+        "SHOW_EXISTING_FRAME_IVF",
+    ] {
+        let (_, ivf) = inputs.iter().find(|(n, _)| n == name).unwrap();
+        let reference = decode(ivf, &ExecutionContext::serial(), true).unwrap();
+        for threads in [1, 4] {
+            let mut dec = make_decoder(&CodecParameters::video(CodecId::new(CODEC_ID_STR))).unwrap();
+            dec.set_execution_context(&ExecutionContext::with_threads(threads));
+            for packet in packets(ivf, true) {
+                dec.send_packet(&packet).unwrap();
+            }
+            dec.flush().unwrap();
+            let mut frames = Vec::new();
+            loop {
+                match dec.receive_decoded() {
+                    Ok(DecodedFrame::Owned(Frame::StreamParams(_))) => continue,
+                    Ok(frame) => frames.push((frame, dec.output_video_dimensions(), dec.output_pixel_format())),
+                    Err(Error::Eof) => break,
+                    _ => panic!("failed to drain {name}"),
+                }
+            }
+            dec.reset().unwrap();
+            drop(dec);
+            assert_eq!(frames.len(), reference.len());
+            let mut shared = false;
+            for ((frame, dims, format), expected) in frames.into_iter().zip(&reference) {
+                assert_eq!((dims, format), (expected.dimensions, expected.format));
+                match frame {
+                    DecodedFrame::Picture(picture) => {
+                        shared = true;
+                        assert_eq!(picture.pts(), expected.pts);
+                        assert_eq!(picture.plane_count(), expected.planes.len());
+                        let mut bytes = 0;
+                        for (plane, (stride, data)) in expected.planes.iter().enumerate() {
+                            bytes += data.len();
+                            assert_eq!(picture.rows(plane) * stride, data.len());
+                            for (row, pixels) in data.chunks_exact(*stride).enumerate() {
+                                assert_eq!(picture.row(plane, row), Some(pixels), "{name}");
+                            }
+                            assert!(picture.row(plane, picture.rows(plane)).is_none());
+                        }
+                        assert!(picture.retained_bytes() >= bytes);
+                        assert_eq!(picture.rows(picture.plane_count()), 0);
+                        assert!(picture.row(picture.plane_count(), 0).is_none());
+                    }
+                    DecodedFrame::Owned(Frame::Video(video)) => {
+                        assert_eq!(video.pts, expected.pts);
+                        assert_eq!(video.planes.len(), expected.planes.len());
+                        for (p, (stride, data)) in video.planes.iter().zip(&expected.planes) {
+                            assert_eq!(p.stride, *stride);
+                            assert_eq!(&p.data, data);
+                        }
+                    }
+                    _ => panic!("non-video frame in {name}"),
+                }
+            }
+            if !name.contains("GRAIN") && cfg!(target_endian = "little") {
+                assert!(shared, "no reference-backed output in {name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn discarded_preroll_preserves_every_retained_picture_and_its_timestamp() {
     let fixtures = corpus();
     for name in [
@@ -236,6 +305,32 @@ fn discarding_a_whole_key_packet_still_allows_show_existing() {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pts, replay.pts);
         assert_eq!(out[0].planes, reference[0].planes);
+    }
+}
+
+#[test]
+fn first_key_needs_no_following_packet_on_open_or_reset() {
+    let (_, ivf) = corpus()
+        .into_iter()
+        .find(|(name, _)| name == "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF")
+        .unwrap();
+    let reference = decode(&ivf, &ExecutionContext::serial(), true).unwrap();
+    let input = packets(&ivf, true);
+    let mut dec = make_decoder(&CodecParameters::video(CODEC_ID_STR.into())).unwrap();
+    dec.set_execution_context(&ExecutionContext::with_threads(4));
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        dec.send_packet(&input[0]).unwrap();
+        drain(dec.as_mut(), &mut out).unwrap();
+        assert_eq!(out, reference[..1]);
+        for packet in &input[1..] {
+            dec.send_packet(packet).unwrap();
+            drain(dec.as_mut(), &mut out).unwrap();
+        }
+        dec.flush().unwrap();
+        drain(dec.as_mut(), &mut out).unwrap();
+        assert_eq!(out, reference);
+        dec.reset().unwrap();
     }
 }
 
@@ -318,6 +413,40 @@ fn malformed_input_returns_an_error_without_stranding_dependents() {
             failed,
             "truncated coded frame must fail at budget {threads}"
         );
+    }
+}
+
+#[test]
+fn damaged_inter_picture_and_its_dependents_fail_after_a_complete_key() {
+    let (_, ivf) = corpus()
+        .into_iter()
+        .find(|(name, _)| name == "SELF_PYR_64X64_Q60_LEN17_DEEP_IVF")
+        .unwrap();
+    let mut input = packets(&ivf, true);
+    // The second temporal unit has five frames. Shorten the first hidden
+    // reference's tile, retaining its header and all four dependent OBUs.
+    // A failed tile must wake readers even without a syntax pass.
+    let data = &mut input[1].data;
+    assert_eq!(&data[..5], &[0x12, 0, 0x32, 0xd8, 0x08]);
+    data.drain(5 + 64..5 + 1112);
+    data.splice(3..5, [64]);
+    for threads in [1, 2, 4, 8] {
+        let mut decoder = make_decoder(&CodecParameters::video(CODEC_ID_STR.into())).unwrap();
+        decoder.set_execution_context(&ExecutionContext::with_threads(threads));
+        let mut out = Vec::new();
+        decoder.send_packet(&input[0]).unwrap();
+        drain(decoder.as_mut(), &mut out).unwrap();
+        assert_eq!(out.len(), 1, "key at {threads} threads");
+        let finish = (|| -> Result<(), Error> {
+            for packet in &input[1..] {
+                decoder.send_packet(packet)?;
+                drain(decoder.as_mut(), &mut out)?;
+            }
+            decoder.flush()?;
+            drain(decoder.as_mut(), &mut out)
+        })();
+        assert!(finish.is_err(), "accepted damaged inter picture at {threads} threads");
+        assert_eq!(out.len(), 1, "displayed damaged picture at {threads} threads");
     }
 }
 
