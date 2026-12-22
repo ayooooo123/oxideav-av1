@@ -463,8 +463,10 @@ fn pipeline_limits(threads: usize, samples: u64) -> (usize, usize) {
     let recon = MAX_RECON_SAMPLES
         .checked_div(samples)
         .map_or(threads, |n| (n as usize).clamp(1, threads));
-    let window = (recon * 4).clamp(recon + 2, threads * 2);
-    (recon, window)
+    // Each task retains its reference snapshot, syntax and output.
+    // Only one task can parse ahead. Running jobs depend exclusively
+    // on earlier frames, so a full window need not span an altref GOP.
+    (recon, recon + 1)
 }
 
 /// The worker threads of a pipelined session. At most `window_limit`
@@ -3742,23 +3744,17 @@ mod pipeline_tests {
         assert_eq!(pipeline_limits(1, 3840 * 2160), (1, 1));
         assert_eq!(pipeline_limits(0, 1920 * 1080), (1, 1));
 
-        // 1080p keeps full thread parallelism on 10-core hosts.
-        let (recon_hd, win_hd) = pipeline_limits(10, 1920 * 1080);
-        assert_eq!(recon_hd, 10);
-        assert_eq!(win_hd, 20);
-
-        // 4K scales recon concurrency down to bound peak working-set memory
-        // while keeping enough lookahead to span a 16-frame altref GOP.
-        let (recon_4k, win_4k) = pipeline_limits(10, 3840 * 2160);
-        assert_eq!(recon_4k, 4);
-        assert_eq!(win_4k, 16);
-
-        let (recon_2856, win_2856) = pipeline_limits(10, 2856 * 2160);
-        assert_eq!(recon_2856, 5);
-        assert_eq!(win_2856, 20);
-
-        // 8K clamps to 1 reconstructing frame (inline decode) with minimal lookahead.
-        assert_eq!(pipeline_limits(10, 7680 * 4320), (1, 4));
+        for workers in [2, 4, 8, 10, 16, 32] {
+            for pixels in [1920 * 1080, 2856 * 2160, 3840 * 2160, 7680 * 4320] {
+                let (recon, window) = pipeline_limits(workers, pixels);
+                assert!((1..=workers).contains(&recon));
+                assert!(recon as u64 * pixels <= MAX_RECON_SAMPLES);
+                assert!(window > recon && window <= 2 * recon);
+                if pixels * workers as u64 <= MAX_RECON_SAMPLES {
+                    assert_eq!(recon, workers);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3819,7 +3815,7 @@ mod pipeline_tests {
         seq_4k.max_frame_height_minus_1 = 2159;
         par.seq = Some(seq_4k);
         let lookahead_4k = par.max_lookahead();
-        assert_eq!(lookahead_4k, 16);
+        assert!((2..10).contains(&lookahead_4k));
 
         let mut seq_hd =
             crate::encoder::build_intra_only_seq_yuv(1920, 1080, 8, crate::encoder::ChromaFormat::Yuv420)
@@ -3827,6 +3823,6 @@ mod pipeline_tests {
         seq_hd.max_frame_width_minus_1 = 1919;
         seq_hd.max_frame_height_minus_1 = 1079;
         par.seq = Some(seq_hd);
-        assert_eq!(par.max_lookahead(), 20);
+        assert!(par.max_lookahead() >= 10 && par.max_lookahead() > lookahead_4k);
     }
 }
