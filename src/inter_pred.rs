@@ -969,21 +969,12 @@ fn convolve_unscaled<R: RefSample>(
     CONVOLVE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let (intermediate, edge_row) = &mut *scratch;
-        // Every intermediate row the vertical pass reads is written
-        // first, so the reused buffer needs no clearing.
-        if intermediate.len() < (h + 7) * w {
-            intermediate.resize((h + 7) * w, 0);
-        }
         if !interior_x && edge_row.len() < span {
             edge_row.resize(span, 0);
         }
-        // Phase 0 is { 0, 0, 0, 128, 0, 0, 0, 0 }: a whole-sample
-        // vertical position reads only intermediate rows 3 ..= h + 2.
-        let rows = if phase_y == 0 { 3..h + 3 } else { 0..h + 7 };
-        for r in rows {
+        let mut horizontal = |r: usize, out: &mut [i32]| {
             let ry = clip3_i32(0, last_y, y0 + r as i32) as usize;
             let row = &ref_plane[ry * ref_stride..];
-            let out = &mut intermediate[r * w..(r + 1) * w];
             if interior_x {
                 let src = &row[x0 as usize..x0 as usize + span];
                 convolve_row(phase_x, kx, src, out, inter_round0);
@@ -993,6 +984,33 @@ fn convolve_unscaled<R: RefSample>(
                 }
                 convolve_row(phase_x, kx, &edge_row[..span], out, inter_round0);
             }
+        };
+        // The only live vertical tap at phase zero is 128. Write the
+        // horizontal result in place and keep the second rounding step
+        // separate: folding it into InterRound0 changes half-way cases.
+        if phase_y == 0 && (FILTER_BITS..32).contains(&inter_round1) {
+            let shift = inter_round1 - FILTER_BITS;
+            let dst = &mut pred[..w * h];
+            for (r, row) in dst.chunks_exact_mut(w).enumerate() {
+                horizontal(r + 3, row);
+            }
+            if shift != 0 {
+                let bias = 1 << (shift - 1);
+                for x in dst {
+                    *x = (*x + bias) >> shift;
+                }
+            }
+            return;
+        }
+        // Zero end taps read no rows, including on the reduced filters
+        // for small blocks. Keep the original pitch and tap offsets.
+        let first = ky.iter().position(|&v| v != 0).unwrap();
+        let last = ky.iter().rposition(|&v| v != 0).unwrap();
+        if intermediate.len() < (h + 7) * w {
+            intermediate.resize((h + 7) * w, 0);
+        }
+        for r in first..h + last {
+            horizontal(r, &mut intermediate[r * w..(r + 1) * w]);
         }
         for r in 0..h {
             let rows = &intermediate[r * w..(r + 8) * w];
@@ -7205,7 +7223,7 @@ pub struct GridObmcContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn obmc_dispatch_leaf(
     grid: &InterModeInfoGrid<'_>,
-    oc: &GridObmcContext<'_>,
+    (avail_u, avail_l): (bool, bool),
     ref_frame_idx: &[u8],
     planes: &mut [PlaneReconContext<'_>],
     mi_row: usize,
@@ -7234,9 +7252,6 @@ fn obmc_dispatch_leaf(
         ref_frame: block_ref_frame as u8,
         mv: [grid.mvs[origin * 4], grid.mvs[origin * 4 + 1]],
     };
-
-    let avail_u = oc.avail_u[origin] != 0;
-    let avail_l = oc.avail_l[origin] != 0;
 
     // §7.11.3.4: the HORIZONTAL (`intermediate[][]`) pass reads
     // `InterpFilters[ candRow ][ candCol ][ 1 ]` (grid slot 1) and the
@@ -7645,6 +7660,7 @@ pub fn reconstruct_inter_frame(
                 0,
                 grid.mi_rows,
                 grid.mi_cols,
+                None,
             )?;
         }
     }
@@ -7680,6 +7696,7 @@ pub(crate) fn reconstruct_inter_leaf_at(
     origin_col: usize,
     frame_mi_rows: u32,
     frame_mi_cols: u32,
+    tile_obmc: Option<(bool, bool)>,
 ) -> Result<(), crate::Error> {
     let mi_rows = grid.mi_rows as usize;
     let mi_cols = grid.mi_cols as usize;
@@ -8083,13 +8100,15 @@ pub(crate) fn reconstruct_inter_leaf_at(
     // no `someUseIntra` sub-block split (OBMC blocks are >= 8×8 luma
     // by the §5.11.27 `use_obmc` eligibility, so the §5.11.33 chroma
     // intra-neighbour split does not arise for them).
-    if leaf_warp.is_none()
-        && let Some(oc) = grid.obmc.as_ref()
-        && oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC
-    {
+    let obmc = tile_obmc.or_else(|| {
+        let oc = grid.obmc.as_ref()?;
+        (oc.motion_modes[origin] == crate::cdf::MOTION_MODE_OBMC)
+            .then(|| (oc.avail_u[origin] != 0, oc.avail_l[origin] != 0))
+    });
+    if leaf_warp.is_none() && let Some(available) = obmc {
         obmc_dispatch_leaf(
             grid,
-            oc,
+            available,
             ref_frame_idx,
             planes,
             mi_row,
@@ -8759,6 +8778,32 @@ mod tests {
                 );
                 assert_eq!(&got[..16], want.as_slice());
                 assert_eq!(got[16], -1);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_only_keeps_both_roundings_and_compound_precision() {
+        let bytes: Vec<u8> = (0..23 * 12).map(|i| (i * 83 + i / 7) as u8).collect();
+        let plane: Vec<_> = bytes.iter().copied().map(u16::from).collect();
+        for filter in 0..6 {
+            for phase in 0..16 {
+                for x in [-2048, 4096, 18432] {
+                    let x = x + (phase << 6);
+                    for r1 in [7, 11] {
+                        let mut out = [i32::MIN; 65];
+                        block_inter_prediction(
+                            0, 0, 0, &bytes, 23, 23, 12, x, 2048, 1024, 1024,
+                            8, 8, filter, 0, 3, r1, &mut out,
+                        ).unwrap();
+                        let expected = literal_block_inter_prediction(
+                            &plane, 23, 23, 12, x, 2048, 1024, 1024,
+                            8, 8, filter as usize, 0, 3, r1,
+                        );
+                        assert_eq!(&out[..64], &expected[..], "phase={phase}, filter={filter}, r1={r1}");
+                        assert_eq!(out[64], i32::MIN);
+                    }
+                }
             }
         }
     }
